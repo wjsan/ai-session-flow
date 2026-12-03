@@ -14,9 +14,9 @@ on:
 # runs with your token before you choose to update.
 jobs:
   sync:
-    uses: wjsan/ai-session-flow/.github/workflows/sync.yml@v0.4.0
+    uses: wjsan/ai-session-flow/.github/workflows/sync.yml@v0.4.1
     with:
-      version: v0.4.0
+      version: v0.4.1
       config: .ai-session-flow.yml
     secrets:
       token: ${{ secrets.AI_SESSION_FLOW_TOKEN }}

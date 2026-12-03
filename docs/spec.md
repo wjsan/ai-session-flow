@@ -162,6 +162,7 @@ GitHub Project fields + issue comments
   - **Claude Code plugin:** hooks map events to the CLI — prompt/tool events → working; permission request, stop and idle notification → waiting; session end → stopped; tool calls classified into stages (file edits → implementation; build/test commands → testing; app runs, requests, flashing → experimentation; `gh pr create` → review).
   - **Other agents with hooks:** same mapping.
   - **Agents without hooks:** an `AGENTS.md` snippet telling the agent to call the CLI at each transition. Less reliable, still useful.
+- **Token budget:** what the hooks give the model is paid in every later request, so it is kept to facts (no instruction that changes how the agent writes every turn) and capped: the session start context (≈300 tokens, once per session and after a compaction) and the notices (only when something happens, at most three). Unit tests hold both to the budget; everything else (stages, attention, the card, the push, sync) runs as code, with no model call.
 - **Command classification** (which shell command means experimentation or testing) is configurable per project.
 
 ## 11. Configuration (draft)
