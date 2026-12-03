@@ -115,7 +115,16 @@ function writeSession(session: SessionState): void {
   const file = sessionFile(session.id);
   const tmp = `${file}.${process.pid}.tmp`;
   writeFileSync(tmp, JSON.stringify(session, null, 2));
-  renameSync(tmp, file);
+  // Windows refuses to replace a file another process is reading at that moment: retry briefly
+  for (let attempt = 0; ; attempt++) {
+    try {
+      renameSync(tmp, file);
+      return;
+    } catch (e: any) {
+      if ((e?.code !== "EPERM" && e?.code !== "EBUSY" && e?.code !== "EACCES") || attempt >= 50) throw e;
+      sleepSync(10);
+    }
+  }
 }
 
 export function saveSession(session: SessionState): void {
@@ -181,7 +190,8 @@ export function withFileLock<T>(lockPath: string, fn: () => T): T {
       closeSync(openSync(lockPath, "wx"));
       break;
     } catch (e: any) {
-      if (e?.code !== "EEXIST") throw e;
+      // Windows answers EPERM/EBUSY while the previous lock file is being deleted
+      if (e?.code !== "EEXIST" && e?.code !== "EPERM" && e?.code !== "EBUSY") throw e;
       try {
         if (Date.now() - statSync(lockPath).mtimeMs > LOCK_STALE_MS) {
           unlinkSync(lockPath);

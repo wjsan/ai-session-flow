@@ -7766,7 +7766,15 @@ function writeSession(session) {
   const file = sessionFile(session.id);
   const tmp = `${file}.${process.pid}.tmp`;
   writeFileSync(tmp, JSON.stringify(session, null, 2));
-  renameSync(tmp, file);
+  for (let attempt = 0; ; attempt++) {
+    try {
+      renameSync(tmp, file);
+      return;
+    } catch (e) {
+      if (e?.code !== "EPERM" && e?.code !== "EBUSY" && e?.code !== "EACCES" || attempt >= 50) throw e;
+      sleepSync(10);
+    }
+  }
 }
 function saveSession(session) {
   withFileLock(sessionFile(session.id) + ".lock", () => writeSession(session));
@@ -7809,7 +7817,7 @@ function withFileLock(lockPath, fn) {
       closeSync(openSync(lockPath, "wx"));
       break;
     } catch (e) {
-      if (e?.code !== "EEXIST") throw e;
+      if (e?.code !== "EEXIST" && e?.code !== "EPERM" && e?.code !== "EBUSY") throw e;
       try {
         if (Date.now() - statSync(lockPath).mtimeMs > LOCK_STALE_MS) {
           unlinkSync(lockPath);
