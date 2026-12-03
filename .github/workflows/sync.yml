@@ -10,9 +10,9 @@ on:
         type: string
         default: .ai-session-flow.yml
       version:
-        description: Branch, tag or commit of wjsan/ai-session-flow to run
+        description: Tag or commit of wjsan/ai-session-flow to run; use the same ref as in `uses:`
         type: string
-        default: main
+        required: true
     secrets:
       token:
         description: Token that can read the repositories and write the Project (classic PAT with repo + project, or a GitHub App token)
@@ -23,6 +23,10 @@ permissions:
 
 jobs:
   sync:
+    # one run at a time: overlapping runs could post the same card twice
+    concurrency:
+      group: ai-session-flow-sync-${{ github.repository }}
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:

@@ -189,7 +189,8 @@ export async function flushOnce(id: string, now = () => new Date()): Promise<Flu
     const issue = snapshot.issues[key];
     if (o.plan.lost) continue;
     // mid-turn only the start of a session is published; the rest waits for the end of the turn
-    const turnOver = snapshot.attention !== "working" || !!issue.release;
+    // an explicit checkpoint (agents without hooks) is published right away
+    const turnOver = snapshot.attention !== "working" || !!issue.release || !!issue.card?.immediate;
     const card = turnOver ? issue.card : undefined;
     if (!card && !o.plan.started) continue;
     const max = o.plan.stages?.max ?? issue.max;

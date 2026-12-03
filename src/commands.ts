@@ -116,7 +116,7 @@ export async function checkpoint(id: string, issueText: string | undefined, summ
     key = resolveIssue(s, issueText, cwd);
     const git = gitInfo(cwd);
     if (git) s.issues[key].root = git.root;
-    if (!usable(s.issues[key]) || !queueCard(s, key, { report: summary, events: ["checkpoint written by hand"] }, now)) throw new Error(`${key} is not held by this session.`);
+    if (!usable(s.issues[key]) || !queueCard(s, key, { report: summary, events: ["checkpoint"], immediate: true }, now)) throw new Error(`${key} is not held by this session.`);
   });
   await flushAndCheck(id, key);
   return key;

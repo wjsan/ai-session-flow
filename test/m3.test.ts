@@ -148,3 +148,14 @@ test("a session follows the board when sync moved the issue ahead", async () => 
   assert.equal(plan.set["Session stage"], undefined); // never written back to Review
   assert.deepEqual(plan.stages, { max: "validation", active: ["validation"] });
 });
+
+test("an explicit checkpoint is marked to be published at once", async () => {
+  const { newSession } = await import("../src/state.js");
+  const { queueCard } = await import("../src/local.js");
+  const s = newSession("codex", "c1", "/w", "x.yml");
+  s.issues["acme/svc#1"] = { max: "testing", active: ["testing"] };
+  queueCard(s, "acme/svc#1", { report: "r", immediate: true }, new Date());
+  assert.equal(s.issues["acme/svc#1"].card?.immediate, true);
+  queueCard(s, "acme/svc#1", { events: ["x"] }, new Date());
+  assert.equal(s.issues["acme/svc#1"].card?.immediate, true); // kept until published
+});

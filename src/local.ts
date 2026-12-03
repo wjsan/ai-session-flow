@@ -131,7 +131,7 @@ export function applyEffect(s: SessionState, config: Config, effect: ToolEffect,
 export function queueCard(
   s: SessionState,
   key: string,
-  u: { events?: string[]; request?: string; report?: string; notify?: boolean },
+  u: { events?: string[]; request?: string; report?: string; notify?: boolean; immediate?: boolean },
   now: Date,
 ): boolean {
   const issue = s.issues[key];
@@ -141,6 +141,7 @@ export function queueCard(
   if (u.request !== undefined) card.request = u.request;
   if (u.report !== undefined) card.report = u.report;
   if (u.notify) card.notify = true;
+  if (u.immediate) card.immediate = true;
   card.at = now.toISOString();
   issue.card = card;
   touch(s, now);

@@ -8255,7 +8255,7 @@ async function flushOnce(id, now = () => /* @__PURE__ */ new Date()) {
   for (const [key, o] of outcomes) {
     const issue = snapshot.issues[key];
     if (o.plan.lost) continue;
-    const turnOver = snapshot.attention !== "working" || !!issue.release;
+    const turnOver = snapshot.attention !== "working" || !!issue.release || !!issue.card?.immediate;
     const card = turnOver ? issue.card : void 0;
     if (!card && !o.plan.started) continue;
     const max = o.plan.stages?.max ?? issue.max;
@@ -8489,6 +8489,7 @@ function queueCard(s, key, u, now) {
   if (u.request !== void 0) card.request = u.request;
   if (u.report !== void 0) card.report = u.report;
   if (u.notify) card.notify = true;
+  if (u.immediate) card.immediate = true;
   card.at = now.toISOString();
   issue.card = card;
   touch(s, now);
@@ -8597,7 +8598,7 @@ async function checkpoint(id, issueText, summary, cwd = process.cwd()) {
     key = resolveIssue(s, issueText, cwd);
     const git = gitInfo(cwd);
     if (git) s.issues[key].root = git.root;
-    if (!usable(s.issues[key]) || !queueCard(s, key, { report: summary, events: ["checkpoint written by hand"] }, now)) throw new Error(`${key} is not held by this session.`);
+    if (!usable(s.issues[key]) || !queueCard(s, key, { report: summary, events: ["checkpoint"], immediate: true }, now)) throw new Error(`${key} is not held by this session.`);
   });
   await flushAndCheck(id, key);
   return key;

@@ -24,7 +24,7 @@ Each issue card on the Project shows two fields, written by the session that own
 Requirements: Node.js 20 or newer, and a GitHub token with the `repo` and `project` scopes. The CLI uses `GH_TOKEN`, then `GITHUB_TOKEN`, then the login of the [GitHub CLI](https://cli.github.com/) (`gh auth login --scopes project`).
 
 ```sh
-npm install -g https://github.com/wjsan/ai-session-flow/tarball/main
+npm install -g https://github.com/wjsan/ai-session-flow/tarball/v0.4.0
 ```
 
 1. **Configure.** Copy [examples/ai-session-flow.yml](examples/ai-session-flow.yml) to `.ai-session-flow.yml` in your repository and set the Project owner and number. The CLI looks for the file from the current folder upwards, so one file in a parent folder covers several repositories.
@@ -85,7 +85,7 @@ Run `ai-session-flow help` for every command. A second session trying to bind an
 
 A pull request merged at night should show the issue as ready to validate in the morning, even if no session started since. Install the scheduled sync in **one** repository:
 
-1. Copy [examples/sync-workflow.yml](examples/sync-workflow.yml) to `.github/workflows/ai-session-flow-sync.yml` in the repository that holds `.ai-session-flow.yml`.
+1. Copy [examples/sync-workflow.yml](examples/sync-workflow.yml) to `.github/workflows/ai-session-flow-sync.yml` in the repository that holds `.ai-session-flow.yml`. It is pinned to a release tag on purpose: the workflow runs with your token, so update the tag (in `uses:` and `version`) when you choose to; a commit SHA is safest.
 2. Add the secret `AI_SESSION_FLOW_TOKEN`: a classic personal access token with the `repo` and `project` scopes (or a GitHub App token) that can read every repository of the Project and write the Project. The default Actions token cannot write Projects.
 
 It runs `ai-session-flow sync` every 30 minutes (and on demand from the Actions tab). In the workflow there are no local sessions, so only the time rules apply: a session shown as working with no activity for `stale_minutes` becomes ⚪.

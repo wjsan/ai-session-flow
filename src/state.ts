@@ -30,7 +30,7 @@ export interface IssueState {
   /** Root of the local repository whose branch is named after the issue (for the checkpoint push). */
   root?: string;
   /** Card update waiting to be published (spec §8): events, and the last request/report of the turn. */
-  card?: { events: string[]; request?: string; report?: string; notify?: boolean; at: string };
+  card?: { events: string[]; request?: string; report?: string; notify?: boolean; immediate?: boolean; at: string };
 }
 
 export interface SessionState {
