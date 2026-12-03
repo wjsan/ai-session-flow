@@ -119,7 +119,7 @@ Until the condition is met, the issue stays in review with attention ⚪, and re
 
 ## 7. Staleness
 
-A session can die without notice (terminal closed, crash). Every write updates `Session heartbeat`. A session whose heartbeat is older than the threshold (default 30 min) is **stale**: its lock can be taken by another session without confirmation.
+A session can die without notice (terminal closed, crash). Every write updates `Session heartbeat`. A session whose heartbeat is older than the threshold (default 30 min) is **stale**. A stale session, or one that ended (attention ⚪, written at session end), no longer holds its issues: another session takes them without confirmation.
 
 What reconciliation shows as ⚪ stopped:
 

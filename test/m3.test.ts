@@ -120,3 +120,17 @@ test("issueInPrompt finds the issue the person names", async () => {
   assert.equal(issueInPrompt("cor #fff e item 9", undefined, config), undefined);
   assert.equal(issueInPrompt(undefined, here, config), undefined);
 });
+
+test("a session that ended does not hold the issue", async () => {
+  const { planIssue } = await import("../src/flush.js");
+  const { newSession, sessionKey } = await import("../src/state.js");
+  const { requestBind } = await import("../src/local.js");
+  const config = parseConfig("project: { owner: acme, number: 1 }", "x.yml");
+  const s = newSession("claude-code", "s9", "/w", "x.yml");
+  const now = new Date("2026-12-03T12:00:00Z");
+  requestBind(s, "acme/svc#1", { force: false, comment: true }, now);
+  const ended = { Session: "claude-code:m:old", "Session heartbeat": "2026-12-03T11:59:00Z", "Session attention": "⚪ Stopped" };
+  const plan = planIssue(config, s, "acme/svc#1", s.issues["acme/svc#1"], ended, undefined, now);
+  assert.equal(plan.lost, undefined);
+  assert.equal(plan.set["Session"], sessionKey(s));
+});

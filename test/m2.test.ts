@@ -90,7 +90,7 @@ test("planIssue: bind takes a free or stale lock and refuses a live one", () => 
   const took = planIssue(config, s, "acme/svc#1", issue, stale, boardOptions, T0);
   assert.equal(took.lost, undefined);
   assert.equal(took.stages?.max, "review");
-  assert.ok(took.started?.includes("no activity"));
+  assert.ok(took.started?.includes("ended or inactive"));
 
   const forced = planIssue(config, s, "acme/svc#1", { ...issue, bind: { force: true, comment: true } }, live, boardOptions, T0);
   assert.ok(forced.started?.includes("forced"));

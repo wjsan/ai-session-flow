@@ -8163,7 +8163,8 @@ function planIssue(config, s, key, issue, remote, boardOptions, now) {
   let max = issue.max;
   let active = issue.active;
   if (issue.bind) {
-    if (holder && holder !== me && !issue.bind.force && !isStale(config, remote[f.heartbeat], now)) {
+    const holderGone = remote[f.attention] === config.attention.stopped || isStale(config, remote[f.heartbeat], now);
+    if (holder && holder !== me && !issue.bind.force && !holderGone) {
       plan.lost = `${key} is held by live session ${holder} (last activity ${remote[f.heartbeat]}); this session did not bind it. Use sub-issues for parallel work, or bind with --force to take it over.`;
       return plan;
     }
@@ -8176,7 +8177,7 @@ function planIssue(config, s, key, issue, remote, boardOptions, now) {
     plan.settled = true;
     if (holder !== me) {
       plan.set[f.session] = me;
-      plan.started = startEvent(config, s, max, holder ? { key: holder, how: isStale(config, remote[f.heartbeat], now) ? "stale" : "forced" } : void 0);
+      plan.started = startEvent(config, s, max, holder ? { key: holder, how: holderGone ? "stale" : "forced" } : void 0);
     }
   } else if (holder !== me) {
     plan.lost = holder ? `${key} is now held by session ${holder}. This session stopped writing to it.` : `${key} is no longer held by this session. This session stopped writing to it.`;
@@ -8210,7 +8211,7 @@ function planIssue(config, s, key, issue, remote, boardOptions, now) {
 function startEvent(config, s, stage2, previous) {
   let text = `session \`${sessionKey(s)}\` started at ${config.stages[stage2]}`;
   if (s.agent === "claude-code") text += ` (resume on ${s.machine}: \`claude --resume ${s.id}\`)`;
-  if (previous) text += ` \u2014 took over from \`${previous.key}\` (${previous.how === "stale" ? "no activity" : "forced"})`;
+  if (previous) text += ` \u2014 took over from \`${previous.key}\` (${previous.how === "stale" ? "ended or inactive" : "forced"})`;
   return text;
 }
 var projectCache = /* @__PURE__ */ new Map();
@@ -8998,7 +8999,7 @@ async function init(config, dryRun = false) {
 }
 
 // src/version.ts
-var VERSION = "0.3.3";
+var VERSION = "0.3.4";
 
 // src/cli.ts
 var HELP = `ai-session-flow ${VERSION} \u2014 track AI coding sessions on a GitHub Project board

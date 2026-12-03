@@ -67,7 +67,9 @@ export function planIssue(
   let active = issue.active;
 
   if (issue.bind) {
-    if (holder && holder !== me && !issue.bind.force && !isStale(config, remote[f.heartbeat], now)) {
+    // a session that ended (attention stopped) or went silent no longer holds the issue
+    const holderGone = remote[f.attention] === config.attention.stopped || isStale(config, remote[f.heartbeat], now);
+    if (holder && holder !== me && !issue.bind.force && !holderGone) {
       plan.lost = `${key} is held by live session ${holder} (last activity ${remote[f.heartbeat]}); this session did not bind it. Use sub-issues for parallel work, or bind with --force to take it over.`;
       return plan;
     }
@@ -80,7 +82,7 @@ export function planIssue(
     plan.settled = true;
     if (holder !== me) {
       plan.set[f.session] = me;
-      plan.started = startEvent(config, s, max, holder ? { key: holder, how: isStale(config, remote[f.heartbeat], now) ? "stale" : "forced" } : undefined);
+      plan.started = startEvent(config, s, max, holder ? { key: holder, how: holderGone ? "stale" : "forced" } : undefined);
     }
   } else if (holder !== me) {
     plan.lost = holder
@@ -122,7 +124,7 @@ export function planIssue(
 function startEvent(config: Config, s: SessionState, stage: Stage, previous?: { key: string; how: "stale" | "forced" }): string {
   let text = `session \`${sessionKey(s)}\` started at ${config.stages[stage]}`;
   if (s.agent === "claude-code") text += ` (resume on ${s.machine}: \`claude --resume ${s.id}\`)`;
-  if (previous) text += ` — took over from \`${previous.key}\` (${previous.how === "stale" ? "no activity" : "forced"})`;
+  if (previous) text += ` — took over from \`${previous.key}\` (${previous.how === "stale" ? "ended or inactive" : "forced"})`;
   return text;
 }
 
