@@ -50,8 +50,7 @@ With the plugin, you don't call the CLI by hand: hooks follow the session.
 /plugin install ai-session-flow@ai-session-flow
 ```
 
-In the VS Code extension `/plugin` is not available: use the `claude` command line (the extension ships one, e.g. `%USERPROFILE%\.vscode\extensionsnthropic.claude-code-<version>esources
-ative-binary\claude.exe` on Windows), from the project folder:
+In the VS Code extension `/plugin` is not available: use the `claude` command line (the extension ships one, e.g. `%USERPROFILE%\.vscode\extensions\anthropic.claude-code-<version>\resources\native-binary\claude.exe` on Windows), from the project folder:
 
 ```
 claude plugin marketplace add wjsan/ai-session-flow
