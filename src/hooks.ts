@@ -5,7 +5,9 @@
  */
 import { compilePatterns, classifyTool } from "./classify.js";
 import { findConfigPath, parseConfig, type Config } from "./config.js";
+import { findAgentPid, listProcesses } from "./agent-process.js";
 import { flushLoop, flushOnce } from "./flush.js";
+import { syncIfDue } from "./sync.js";
 import { gitInfo } from "./git.js";
 import { applyEffect, setAttention, touch, usable } from "./local.js";
 import { loadSession, newSession, updateSession, type SessionState } from "./state.js";
@@ -29,9 +31,13 @@ export interface HookOutput {
 
 const AGENT = "claude-code";
 
+/** Path of the CLI script, for the commands suggested to the agent. */
+let scriptPath = process.argv[1] ?? "ai-session-flow";
+
 /** Handles one hook event. Returns what to print; never throws for the agent's sake (the caller catches). */
 export function handleHook(input: HookInput, script: string, now = new Date()): HookOutput {
   if (!input?.session_id || !input.hook_event_name) return {};
+  scriptPath = script;
   const event = input.hook_event_name;
   const cwd = input.cwd ?? process.cwd();
 
@@ -45,7 +51,6 @@ export function handleHook(input: HookInput, script: string, now = new Date()): 
     }
     if (!s.configPath) return s;
     config = parseConfig(readFileSync(s.configPath, "utf8"), s.configPath);
-    s.agentPid = process.ppid;
     applyEvent(s, config, input, now);
     return s;
   });
@@ -92,7 +97,16 @@ function applyEvent(s: SessionState, config: Config, input: HookInput, now: Date
       const shellCwd = input.cwd ?? s.cwd;
       for (const effect of classifyTool(input.tool_name ?? "", input.tool_input, compilePatterns(config.classify))) {
         const where = effect.kind === "edit" ? effect.path || shellCwd : (effect.cwd ?? shellCwd);
-        applyEffect(s, config, effect, gitInfo(where), now);
+        const before = Object.fromEntries(Object.entries(s.issues).map(([k, i]) => [k, i.max]));
+        const key = applyEffect(s, config, effect, gitInfo(where), now);
+        const issue = key ? s.issues[key] : undefined;
+        if (key && issue && before[key] !== undefined && before[key] !== issue.max) {
+          // the person (or another agent) may continue elsewhere: keep the checkpoint current (spec §8)
+          s.notices.push(
+            `the stage of ${key} is now ${config.stages[issue.max]}. Update the checkpoint (it also pushes the branch): ` +
+              `${cliCommand(scriptPath)} checkpoint --session ${s.id} --issue ${key} --body "<where you are; what was tried and ruled out; what is next; open questions>"`,
+          );
+        }
       }
       return;
     }
@@ -128,7 +142,8 @@ function sessionStartContext(s: SessionState, config: Config, script: string): s
     "Stages and attention are updated automatically from your tool calls. Working on a branch named after an issue (e.g. 42-slug) binds that issue.",
     `To bind an issue explicitly (ask the person if it is unclear which one): ${cli} bind <owner/repo#N> --session ${s.id}`,
     `Stages the hooks cannot see are set explicitly, e.g. when validation is finished: ${cli} stage done --session ${s.id}`,
-    `Other commands: focus <issue>, abandon [<issue>], status (always pass --session ${s.id}).`,
+    `When the stage changes you will be asked to update the checkpoint comment (${cli} checkpoint --session ${s.id} --body "..."): it lets another session or machine continue, and it pushes the branch.`,
+    `Other commands: focus <issue>, abandon [<issue>], sync, status (always pass --session ${s.id}).`,
   ];
   return lines.join("\n");
 }
@@ -139,11 +154,29 @@ function sessionStartContext(s: SessionState, config: Config, script: string): s
  */
 export async function handleFlushHook(input: HookInput): Promise<void> {
   if (!input?.session_id) return;
-  const s = loadSession(input.session_id);
+  const s0 = loadSession(input.session_id);
+  if (!s0 && !findConfigPath(input.cwd ?? process.cwd())) return; // not a tracked folder
+  // runs in parallel with the synchronous hook, which creates the session at its first event
+  let s = s0;
+  for (let i = 0; !s && i < 20; i++) {
+    await new Promise((r) => setTimeout(r, 150));
+    s = loadSession(input.session_id);
+  }
   if (!s?.configPath) return;
   if (input.hook_event_name === "SessionEnd") {
     await flushOnce(s.id);
     return;
+  }
+  if (input.hook_event_name === "SessionStart") {
+    // who is the agent process (for liveness), then reconcile the board (at most every few minutes)
+    const pid = findAgentPid(listProcesses());
+    if (pid) {
+      updateSession(s.id, (x) => {
+        if (x) x.agentPid = pid;
+        return x;
+      });
+    }
+    await syncIfDue(parseConfig(readFileSync(s.configPath, "utf8"), s.configPath));
   }
   // No dirty check here: this hook runs in parallel with the synchronous one, which may not have
   // written the change yet. The flusher waits a moment, then exits at once if there is nothing to send.

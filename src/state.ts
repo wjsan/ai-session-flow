@@ -42,7 +42,7 @@ export interface SessionState {
   attentionChangedAt: string;
   /** Write attention without waiting for the debounce (explicit commands, session end). */
   attentionImmediate?: boolean;
-  /** Process id of the agent (parent of the hooks), for liveness checks. */
+  /** Process id of the agent itself (found among the hook's ancestors), for liveness checks on this machine. */
   agentPid?: number;
   /** Issue the session acts on when no branch tells otherwise (spec §6). */
   focus?: string;
