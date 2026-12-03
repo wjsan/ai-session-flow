@@ -1,0 +1,308 @@
+/**
+ * Sends a session's local state to GitHub. Hooks never call GitHub: they change
+ * the session file and start a detached flusher, which batches the writes.
+ */
+import { closeSync, openSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { loadConfig, parseConfig, type Config } from "./config.js";
+import { parseIssueRef } from "./issue-ref.js";
+import { addComment, forwardColumn, getOrAddItem, getProject, writeFields, type FieldWrite, type FieldValues, type ProjectInfo } from "./project.js";
+import { isStage, stageOrder, type ProgressStage, type Stage } from "./stages.js";
+import { isAlive, loadSession, safeName, sessionKey, sessionsDir, updateSession, type IssueState, type SessionState } from "./state.js";
+
+export function sessionConfig(s: SessionState): Config {
+  return s.configPath ? parseConfig(readFileSync(s.configPath, "utf8"), s.configPath) : loadConfig(s.cwd);
+}
+
+export function fieldNames(config: Config): string[] {
+  const f = config.fields;
+  const names = [f.stage, f.attention, f.session, f.heartbeat];
+  if (config.board) names.push(config.board.field);
+  return names;
+}
+
+function stageFromName(config: Config, name: string | undefined): Stage | undefined {
+  if (!name) return undefined;
+  const entry = Object.entries(config.stages).find(([, display]) => display === name);
+  return entry && isStage(entry[0]) ? entry[0] : undefined;
+}
+
+export function isStale(config: Config, heartbeat: string | undefined, now: Date): boolean {
+  if (!heartbeat) return true;
+  const t = Date.parse(heartbeat);
+  return Number.isNaN(t) || now.getTime() - t > config.staleMinutes * 60_000;
+}
+
+export interface IssuePlan {
+  /** Field name → value to write (option name or text); null clears the field. */
+  set: Record<string, string | null>;
+  /** The issue is held by another session: no writes, tell the person. */
+  lost?: string;
+  /** Session start comment to post. */
+  comment?: string;
+  /** Stages after a bind (merged with what the board already showed). */
+  stages?: { max: ProgressStage; active: ProgressStage[] };
+  /** Bind or release done. */
+  settled?: boolean;
+  /** Attention differs but is still inside the debounce window: flush again at this time. */
+  retryAt?: number;
+}
+
+/** What to write for one issue, from the local state and the values on the board. Pure. */
+export function planIssue(
+  config: Config,
+  s: SessionState,
+  key: string,
+  issue: IssueState,
+  remote: FieldValues,
+  boardOptions: { name: string }[] | undefined,
+  now: Date,
+): IssuePlan {
+  const f = config.fields;
+  const me = sessionKey(s);
+  const holder = remote[f.session];
+  const plan: IssuePlan = { set: {} };
+  let max = issue.max;
+  let active = issue.active;
+
+  if (issue.bind) {
+    if (holder && holder !== me && !issue.bind.force && !isStale(config, remote[f.heartbeat], now)) {
+      plan.lost = `${key} is held by live session ${holder} (last activity ${remote[f.heartbeat]}); this session did not bind it. Use sub-issues for parallel work, or bind with --force to take it over.`;
+      return plan;
+    }
+    const shown = stageFromName(config, remote[f.stage]);
+    const start: ProgressStage = shown && shown !== "abandoned" ? shown : "planning";
+    const local = issue.max === "abandoned" ? "planning" : issue.max;
+    max = stageOrder(start) > stageOrder(local) ? start : local;
+    active = stageOrder(start) > stageOrder(local) ? [start] : issue.active.length ? issue.active : [max];
+    plan.stages = { max, active };
+    plan.settled = true;
+    if (holder !== me) {
+      plan.set[f.session] = me;
+      if (issue.bind.comment) plan.comment = startComment(config, s, max, holder ? { key: holder, how: isStale(config, remote[f.heartbeat], now) ? "stale" : "forced" } : undefined);
+    }
+  } else if (holder !== me) {
+    plan.lost = holder
+      ? `${key} is now held by session ${holder}. This session stopped writing to it.`
+      : `${key} is no longer held by this session. This session stopped writing to it.`;
+    return plan;
+  }
+
+  if (issue.release) {
+    plan.set[f.stage] = config.stages.abandoned;
+    plan.set[f.attention] = config.attention.stopped;
+    plan.set[f.session] = null;
+    plan.settled = true;
+    return plan;
+  }
+  if (max === "abandoned") return plan;
+
+  if (remote[f.stage] !== config.stages[max]) plan.set[f.stage] = config.stages[max];
+
+  const attention = config.attention[s.attention];
+  if (remote[f.attention] !== attention) {
+    const due = Date.parse(s.attentionChangedAt) + config.attentionDebounceSeconds * 1000;
+    if (s.attentionImmediate || issue.bind || remote[f.attention] === undefined || now.getTime() >= due) plan.set[f.attention] = attention;
+    else plan.retryAt = due;
+  }
+
+  const target = config.board?.map[max];
+  if (config.board && target && boardOptions) {
+    const column = forwardColumn(boardOptions, remote[config.board.field], target);
+    if (column) plan.set[config.board.field] = column;
+  }
+
+  const lastBeat = Date.parse(remote[f.heartbeat] ?? "");
+  const beatDue = Number.isNaN(lastBeat) || now.getTime() - lastBeat >= config.heartbeatMinutes * 60_000;
+  if ((Object.keys(plan.set).length || beatDue) && remote[f.heartbeat] !== s.lastActivity) plan.set[f.heartbeat] = s.lastActivity;
+  return plan;
+}
+
+function startComment(config: Config, s: SessionState, stage: Stage, previous?: { key: string; how: "stale" | "forced" }): string {
+  const lines = [
+    "<!-- ai-session-flow:session-start -->",
+    `🤖 **Session started** at stage **${config.stages[stage]}**`,
+    "",
+    `- Session: \`${sessionKey(s)}\``,
+    `- Agent: ${s.agent} · Machine: ${s.machine}`,
+  ];
+  if (s.agent === "claude-code") lines.push(`- Resume on that machine: \`claude --resume ${s.id}\``);
+  if (previous) lines.push(`- Took over from \`${previous.key}\` (${previous.how === "stale" ? "no activity, stale" : "forced takeover"}).`);
+  return lines.join("\n");
+}
+
+export interface FlushResult {
+  /** Issues that lost their lock (messages). */
+  lost: string[];
+  /** Flush again at this time (attention debounce). */
+  retryAt?: number;
+}
+
+const projectCache = new Map<string, Promise<ProjectInfo>>();
+
+/** One pass: reads the bound issues, writes every difference in one request, records the result. */
+export async function flushOnce(id: string, now = () => new Date()): Promise<FlushResult> {
+  const snapshot = loadSession(id);
+  if (!snapshot) return { lost: [] };
+  const config = sessionConfig(snapshot);
+  const cacheKey = `${config.project.owner}/${config.project.number}`;
+  if (!projectCache.has(cacheKey)) projectCache.set(cacheKey, getProject(config.project.owner, config.project.number));
+  const project = await projectCache.get(cacheKey)!;
+  const boardOptions = config.board ? project.fields.get(config.board.field)?.options : undefined;
+
+  const writes: FieldWrite[] = [];
+  const comments: { issueId: string; body: string }[] = [];
+  const outcomes = new Map<string, { plan: IssuePlan; itemId: string; issueId: string }>();
+  let retryAt: number | undefined;
+
+  for (const [key, issue] of Object.entries(snapshot.issues)) {
+    if (issue.lost) continue;
+    if (issue.max === "abandoned" && !issue.release && !issue.bind) continue;
+    const item = await getOrAddItem(project, parseIssueRef(key), fieldNames(config));
+    const plan = planIssue(config, snapshot, key, issue, item.values, boardOptions, now());
+    outcomes.set(key, { plan, itemId: item.itemId, issueId: item.issueId });
+    for (const [field, value] of Object.entries(plan.set)) {
+      writes.push(value === null ? { itemId: item.itemId, field, clear: true } : project.fields.get(field)?.dataType === "SINGLE_SELECT" ? { itemId: item.itemId, field, option: value } : { itemId: item.itemId, field, text: value });
+    }
+    if (plan.comment) comments.push({ issueId: item.issueId, body: plan.comment });
+    if (plan.retryAt) retryAt = Math.min(retryAt ?? Infinity, plan.retryAt);
+  }
+
+  await writeFields(project, writes);
+
+  // A bind is read-then-write: read the lock back so that a session that lost a race finds out now.
+  for (const [key, o] of outcomes) {
+    if (!o.plan.settled || !snapshot.issues[key].bind || o.plan.lost) continue;
+    const check = await getOrAddItem(project, parseIssueRef(key), [config.fields.session]);
+    if (check.values[config.fields.session] !== sessionKey(snapshot)) {
+      o.plan.lost = `${key} was bound by session ${check.values[config.fields.session]} at the same time. This session did not bind it.`;
+      o.plan.comment = undefined;
+    }
+  }
+  for (const c of comments) {
+    const owner = [...outcomes.values()].find((o) => o.issueId === c.issueId);
+    if (owner && !owner.plan.lost) await addComment(c.issueId, c.body);
+  }
+
+  const lost: string[] = [];
+  updateSession(id, (s) => {
+    if (!s) return s;
+    for (const [key, o] of outcomes) {
+      const issue = s.issues[key];
+      if (!issue) continue;
+      issue.itemId = o.itemId;
+      issue.issueId = o.issueId;
+      if (o.plan.lost) {
+        issue.lost = true;
+        issue.bind = undefined;
+        issue.active = [];
+        s.notices.push(o.plan.lost);
+        lost.push(o.plan.lost);
+        if (s.focus === key) s.focus = undefined;
+        continue;
+      }
+      if (o.plan.stages && issue.bind) {
+        // keep local progress made while the bind was pending
+        const local = issue.max === "abandoned" ? "planning" : issue.max;
+        if (stageOrder(o.plan.stages.max) >= stageOrder(local)) {
+          issue.max = o.plan.stages.max;
+          issue.active = o.plan.stages.active;
+        }
+      }
+      if (o.plan.settled) {
+        issue.bind = undefined;
+        issue.release = undefined;
+      }
+    }
+    if (!retryAt) s.attentionImmediate = false;
+    s.flushedVersion = Math.max(s.flushedVersion, snapshot.version);
+    return s;
+  });
+  return { lost, retryAt };
+}
+
+const MIN_INTERVAL_MS = 3000;
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((r) => setTimeout(r, ms));
+}
+
+function pidFile(id: string): string {
+  return join(sessionsDir(), `${safeName(id)}.flush.pid`);
+}
+
+/**
+ * Flusher: one per session at a time, exits when everything is on GitHub.
+ * Runs inside an async (non-blocking) agent hook, so no detached process and
+ * no console window is ever created.
+ */
+export async function flushLoop(id: string): Promise<void> {
+  for (let round = 0; round < 20; round++) {
+    if (!acquire(id)) return; // another flusher of this session is running
+    let failed = false;
+    try {
+      failed = !(await flushUntilClean(id));
+    } finally {
+      release(id);
+    }
+    // a hook may have changed the session while this flusher was releasing
+    const s = loadSession(id);
+    if (failed || !s || s.version === s.flushedVersion) return;
+  }
+}
+
+function acquire(id: string): boolean {
+  const file = pidFile(id);
+  try {
+    closeSync(openSync(file, "wx"));
+  } catch {
+    try {
+      const pid = Number(readFileSync(file, "utf8"));
+      if (pid && pid !== process.pid && isAlive(pid)) return false;
+    } catch {
+      return false;
+    }
+  }
+  writeFileSync(file, String(process.pid));
+  return true;
+}
+
+function release(id: string): void {
+  const file = pidFile(id);
+  try {
+    if (readFileSync(file, "utf8") === String(process.pid)) unlinkSync(file);
+  } catch {
+    // already gone
+  }
+}
+
+/** Returns false when GitHub could not be reached (a notice is left for the agent). */
+async function flushUntilClean(id: string): Promise<boolean> {
+  let failures = 0;
+  for (;;) {
+    await sleep(MIN_INTERVAL_MS); // coalesce bursts of hooks into one flush
+    if (!loadSession(id)) return true;
+    try {
+      const r = await flushOnce(id);
+      failures = 0;
+      const after = loadSession(id);
+      if (!after) return true;
+      if (r.retryAt) {
+        await sleep(Math.max(0, r.retryAt - Date.now()));
+        continue;
+      }
+      if (after.version === after.flushedVersion) return true;
+    } catch (e) {
+      failures += 1;
+      if (failures >= 3) {
+        const msg = e instanceof Error ? e.message : String(e);
+        updateSession(id, (x) => {
+          if (x) x.notices.push(`ai-session-flow could not update GitHub: ${msg}`);
+          return x;
+        });
+        return false;
+      }
+      await sleep(MIN_INTERVAL_MS * 2 ** failures);
+    }
+  }
+}

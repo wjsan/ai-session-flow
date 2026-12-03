@@ -1,0 +1,8 @@
+{
+  "name": "ai-session-flow",
+  "version": "0.2.2",
+  "description": "Track the stage and attention of every Claude Code session on your GitHub Project board",
+  "author": { "name": "wjsan" },
+  "homepage": "https://github.com/wjsan/ai-session-flow",
+  "license": "MIT"
+}

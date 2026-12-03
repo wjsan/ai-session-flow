@@ -149,6 +149,31 @@ export async function createTextField(project: ProjectInfo, name: string): Promi
   );
 }
 
+export type FieldWrite =
+  | { itemId: string; field: string; option: string }
+  | { itemId: string; field: string; text: string }
+  | { itemId: string; field: string; clear: true };
+
+/** All field writes in one GraphQL request (aliased mutations). */
+export async function writeFields(project: ProjectInfo, writes: FieldWrite[]): Promise<void> {
+  if (!writes.length) return;
+  const parts = writes.map((w, i) => {
+    const field = requireField(project, w.field);
+    const base = `projectId: ${JSON.stringify(project.id)}, itemId: ${JSON.stringify(w.itemId)}, fieldId: ${JSON.stringify(field.id)}`;
+    if ("clear" in w) return `m${i}: clearProjectV2ItemFieldValue(input: { ${base} }) { clientMutationId }`;
+    let value: string;
+    if ("option" in w) {
+      const option = field.options?.find((o) => o.name === w.option);
+      if (!option) throw new Error(`Field "${w.field}" has no option "${w.option}".`);
+      value = `{ singleSelectOptionId: ${JSON.stringify(option.id)} }`;
+    } else {
+      value = `{ text: ${JSON.stringify(w.text)} }`;
+    }
+    return `m${i}: updateProjectV2ItemFieldValue(input: { ${base}, value: ${value} }) { clientMutationId }`;
+  });
+  await graphql(`mutation {\n${parts.join("\n")}\n}`);
+}
+
 export async function addComment(subjectId: string, body: string): Promise<void> {
   await graphql(
     `mutation($s: ID!, $b: String!) { addComment(input: { subjectId: $s, body: $b }) { clientMutationId } }`,
