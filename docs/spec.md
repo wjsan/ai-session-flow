@@ -129,4 +129,4 @@ GitHub Project fields + issue comments
 - How validation is checked as "really done" (what evidence the AI collects while the person tests).
 - How the stage fields relate to an existing Status column workflow on the board (adopting projects decide).
 - Language of the CLI implementation.
-- License.
+
