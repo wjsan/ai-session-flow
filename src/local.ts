@@ -78,7 +78,10 @@ export function issueForGit(s: SessionState, config: Config, git: GitInfo | unde
       const key = formatRef({ owner: git.owner, repo: git.repo, number });
       const issue = s.issues[key];
       if (!issue) requestBind(s, key, { force: false, comment: true }, now);
-      if (!issue || usable(issue)) return key;
+      if (!issue || usable(issue)) {
+        s.issues[key].root = git.root;
+        return key;
+      }
     }
   }
   return s.focus && usable(s.issues[s.focus]) ? s.focus : undefined;
@@ -114,4 +117,13 @@ export function applyEffect(s: SessionState, config: Config, effect: ToolEffect,
   issue.active = progress.active;
   if (`${issue.max}|${issue.active.join(",")}` !== before) touch(s, now);
   return key;
+}
+
+/** Queues the agent's checkpoint summary for the flusher. Returns false if the session cannot write to the issue. */
+export function requestCheckpoint(s: SessionState, key: string, summary: string, now: Date): boolean {
+  const issue = s.issues[key];
+  if (!usable(issue)) return false;
+  issue.checkpoint = { summary, at: now.toISOString() };
+  touch(s, now);
+  return true;
 }

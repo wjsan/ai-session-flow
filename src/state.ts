@@ -27,6 +27,10 @@ export interface IssueState {
   release?: boolean;
   /** Another session holds the issue: this session no longer writes to it. */
   lost?: boolean;
+  /** Root of the local repository whose branch is named after the issue (for the checkpoint push). */
+  root?: string;
+  /** Checkpoint summary written by the agent, waiting to be published. */
+  checkpoint?: { summary: string; at: string };
 }
 
 export interface SessionState {

@@ -7510,8 +7510,106 @@ function parseConfig(text, path) {
   };
 }
 
-// src/commands.ts
+// src/flush.ts
+import { closeSync as closeSync2, openSync as openSync2, readFileSync as readFileSync4, unlinkSync as unlinkSync2, writeFileSync as writeFileSync2 } from "node:fs";
+import { join as join4 } from "node:path";
+
+// src/issue-ref.ts
+function formatRef(ref) {
+  return `${ref.owner}/${ref.repo}#${ref.number}`;
+}
+function parseRemoteUrl(url) {
+  const m = /github\.com[:/]([^/]+)\/([^/]+?)(?:\.git)?\/?$/.exec(url.trim());
+  return m ? { owner: m[1], repo: m[2] } : void 0;
+}
+function parseIssueRef(text, here2) {
+  const value = text.trim();
+  let m = /^https:\/\/github\.com\/([^/]+)\/([^/]+)\/issues\/(\d+)/.exec(value);
+  if (m) return { owner: m[1], repo: m[2], number: Number(m[3]) };
+  m = /^([^/#\s]+)\/([^/#\s]+)#(\d+)$/.exec(value);
+  if (m) return { owner: m[1], repo: m[2], number: Number(m[3]) };
+  m = /^([^/#\s]+)#(\d+)$/.exec(value);
+  if (m) {
+    if (!here2) throw new Error(`"${value}": cannot tell the owner outside a GitHub repository; use owner/repo#N.`);
+    return { owner: here2.owner, repo: m[1], number: Number(m[2]) };
+  }
+  m = /^#?(\d+)$/.exec(value);
+  if (m) {
+    if (!here2) throw new Error(`"${value}": not inside a GitHub repository; use owner/repo#N.`);
+    return { owner: here2.owner, repo: here2.repo, number: Number(m[1]) };
+  }
+  throw new Error(`"${value}" is not an issue reference (owner/repo#N, #N or an issue URL).`);
+}
+function issueFromBranch(branch, pattern) {
+  const m = new RegExp(pattern).exec(branch);
+  return m?.[1] ? Number(m[1]) : void 0;
+}
+
+// src/checkpoint.ts
 import { execFileSync as execFileSync2 } from "node:child_process";
+
+// src/git.ts
+import { existsSync as existsSync2, readFileSync as readFileSync2, statSync } from "node:fs";
+import { dirname as dirname2, isAbsolute, join as join2, resolve as resolve2 } from "node:path";
+function gitInfo(path) {
+  let dir = resolve2(path);
+  try {
+    if (!statSync(dir).isDirectory()) dir = dirname2(dir);
+  } catch {
+    dir = dirname2(dir);
+  }
+  for (; ; ) {
+    const dotGit = join2(dir, ".git");
+    if (existsSync2(dotGit)) return readGit(dir, dotGit);
+    const parent = dirname2(dir);
+    if (parent === dir) return void 0;
+    dir = parent;
+  }
+}
+function readGit(root, dotGit) {
+  let gitDir = dotGit;
+  let commonDir = dotGit;
+  try {
+    if (statSync(dotGit).isFile()) {
+      const m = /^gitdir:\s*(.+)$/m.exec(readFileSync2(dotGit, "utf8"));
+      if (m) gitDir = isAbsolute(m[1].trim()) ? m[1].trim() : resolve2(root, m[1].trim());
+      const common = join2(gitDir, "commondir");
+      commonDir = existsSync2(common) ? resolve2(gitDir, readFileSync2(common, "utf8").trim()) : gitDir;
+    }
+  } catch {
+    return { root };
+  }
+  const info = { root };
+  try {
+    const head = readFileSync2(join2(gitDir, "HEAD"), "utf8").trim();
+    const m = /^ref:\s*refs\/heads\/(.+)$/.exec(head);
+    if (m) info.branch = m[1];
+  } catch {
+  }
+  try {
+    const config = readFileSync2(join2(commonDir, "config"), "utf8");
+    const url = originUrl(config);
+    const remote = url ? parseRemoteUrl(url) : void 0;
+    if (remote) Object.assign(info, remote);
+  } catch {
+  }
+  return info;
+}
+function originUrl(config) {
+  let inOrigin = false;
+  for (const line of config.split(/\r?\n/)) {
+    const section = /^\s*\[(.+)\]\s*$/.exec(line);
+    if (section) {
+      inOrigin = /^remote\s+"origin"$/.test(section[1].trim());
+      continue;
+    }
+    if (inOrigin) {
+      const m = /^\s*url\s*=\s*(.+?)\s*$/.exec(line);
+      if (m) return m[1];
+    }
+  }
+  return void 0;
+}
 
 // src/github.ts
 import { execFileSync } from "node:child_process";
@@ -7789,62 +7887,27 @@ async function addCommentUrl(subjectId, body) {
   return data.addComment.commentEdge.node.url;
 }
 
-// src/flush.ts
-import { closeSync as closeSync2, openSync as openSync2, readFileSync as readFileSync3, unlinkSync as unlinkSync2, writeFileSync as writeFileSync2 } from "node:fs";
-import { join as join3 } from "node:path";
-
-// src/issue-ref.ts
-function formatRef(ref) {
-  return `${ref.owner}/${ref.repo}#${ref.number}`;
-}
-function parseRemoteUrl(url) {
-  const m = /github\.com[:/]([^/]+)\/([^/]+?)(?:\.git)?\/?$/.exec(url.trim());
-  return m ? { owner: m[1], repo: m[2] } : void 0;
-}
-function parseIssueRef(text, here2) {
-  const value = text.trim();
-  let m = /^https:\/\/github\.com\/([^/]+)\/([^/]+)\/issues\/(\d+)/.exec(value);
-  if (m) return { owner: m[1], repo: m[2], number: Number(m[3]) };
-  m = /^([^/#\s]+)\/([^/#\s]+)#(\d+)$/.exec(value);
-  if (m) return { owner: m[1], repo: m[2], number: Number(m[3]) };
-  m = /^([^/#\s]+)#(\d+)$/.exec(value);
-  if (m) {
-    if (!here2) throw new Error(`"${value}": cannot tell the owner outside a GitHub repository; use owner/repo#N.`);
-    return { owner: here2.owner, repo: m[1], number: Number(m[2]) };
-  }
-  m = /^#?(\d+)$/.exec(value);
-  if (m) {
-    if (!here2) throw new Error(`"${value}": not inside a GitHub repository; use owner/repo#N.`);
-    return { owner: here2.owner, repo: here2.repo, number: Number(m[1]) };
-  }
-  throw new Error(`"${value}" is not an issue reference (owner/repo#N, #N or an issue URL).`);
-}
-function issueFromBranch(branch, pattern) {
-  const m = new RegExp(pattern).exec(branch);
-  return m?.[1] ? Number(m[1]) : void 0;
-}
-
 // src/state.ts
 import { randomUUID } from "node:crypto";
 import {
   closeSync,
-  existsSync as existsSync2,
+  existsSync as existsSync3,
   mkdirSync,
   openSync,
-  readFileSync as readFileSync2,
+  readFileSync as readFileSync3,
   readdirSync,
   renameSync,
-  statSync,
+  statSync as statSync2,
   unlinkSync,
   writeFileSync
 } from "node:fs";
 import { homedir as homedir2, hostname } from "node:os";
-import { join as join2 } from "node:path";
+import { join as join3 } from "node:path";
 function stateDir() {
-  return process.env.AI_SESSION_FLOW_HOME ?? join2(homedir2(), ".ai-session-flow");
+  return process.env.AI_SESSION_FLOW_HOME ?? join3(homedir2(), ".ai-session-flow");
 }
 function sessionsDir() {
-  const dir = join2(stateDir(), "sessions");
+  const dir = join3(stateDir(), "sessions");
   mkdirSync(dir, { recursive: true });
   return dir;
 }
@@ -7873,12 +7936,12 @@ function newSession(agent, id, cwd = process.cwd(), configPath) {
   };
 }
 function sessionFile(id) {
-  return join2(sessionsDir(), `${safeName(id)}.json`);
+  return join3(sessionsDir(), `${safeName(id)}.json`);
 }
 function loadSession(id) {
   const file = sessionFile(id);
-  if (!existsSync2(file)) return void 0;
-  return migrate(JSON.parse(readFileSync2(file, "utf8")));
+  if (!existsSync3(file)) return void 0;
+  return migrate(JSON.parse(readFileSync3(file, "utf8")));
 }
 function migrate(s) {
   s.attentionChangedAt ??= s.lastActivity;
@@ -7903,7 +7966,7 @@ function writeSession(session) {
 }
 function saveSession(session) {
   withFileLock(sessionFile(session.id) + ".lock", () => writeSession(session));
-  writeFileSync(join2(stateDir(), "current"), session.id);
+  writeFileSync(join3(stateDir(), "current"), session.id);
 }
 function updateSession(id, fn) {
   return withFileLock(sessionFile(id) + ".lock", () => {
@@ -7913,7 +7976,7 @@ function updateSession(id, fn) {
   });
 }
 function listSessions() {
-  return readdirSync(sessionsDir()).filter((f) => f.endsWith(".json")).map((f) => migrate(JSON.parse(readFileSync2(join2(sessionsDir(), f), "utf8")))).sort((a, b) => b.lastActivity.localeCompare(a.lastActivity));
+  return readdirSync(sessionsDir()).filter((f) => f.endsWith(".json")).map((f) => migrate(JSON.parse(readFileSync3(join3(sessionsDir(), f), "utf8")))).sort((a, b) => b.lastActivity.localeCompare(a.lastActivity));
 }
 function resolveSession(explicit) {
   let id = explicit ?? process.env.AI_SESSION_FLOW_SESSION;
@@ -7927,8 +7990,8 @@ function resolveSession(explicit) {
   return session;
 }
 function readCurrent() {
-  const file = join2(stateDir(), "current");
-  return existsSync2(file) ? readFileSync2(file, "utf8").trim() || void 0 : void 0;
+  const file = join3(stateDir(), "current");
+  return existsSync3(file) ? readFileSync3(file, "utf8").trim() || void 0 : void 0;
 }
 var LOCK_WAIT_MS = 5e3;
 var LOCK_STALE_MS = 15e3;
@@ -7944,7 +8007,7 @@ function withFileLock(lockPath, fn) {
     } catch (e) {
       if (e?.code !== "EEXIST" && e?.code !== "EPERM" && e?.code !== "EBUSY") throw e;
       try {
-        if (Date.now() - statSync(lockPath).mtimeMs > LOCK_STALE_MS) {
+        if (Date.now() - statSync2(lockPath).mtimeMs > LOCK_STALE_MS) {
           unlinkSync(lockPath);
           continue;
         }
@@ -7973,9 +8036,86 @@ function isAlive(pid) {
   }
 }
 
+// src/checkpoint.ts
+var ISSUE = String.raw`([^\s/#]+\/[^\s/#]+#\d+)`;
+var CHECKPOINT = new RegExp(String.raw`<!--\s*ai-session-flow:checkpoint\s+${ISSUE}\s*-->([\s\S]*?)<!--\s*\/ai-session-flow:checkpoint\s*-->`, "g");
+var BIND = new RegExp(String.raw`<!--\s*ai-session-flow:bind\s+${ISSUE}\s*-->`, "g");
+function parseMarkers(text) {
+  const out = { binds: [], checkpoints: [] };
+  if (!text) return out;
+  for (const m of text.matchAll(BIND)) out.binds.push(formatRef(parseIssueRef(m[1])));
+  for (const m of text.matchAll(CHECKPOINT)) {
+    const summary = m[2].trim();
+    if (summary) out.checkpoints.push({ key: formatRef(parseIssueRef(m[1])), summary });
+  }
+  return out;
+}
+function checkpointMarker(s) {
+  return `<!-- ai-session-flow:checkpoint-comment session=${sessionKey(s)} -->`;
+}
+function checkpointTemplate(key) {
+  return `<!-- ai-session-flow:checkpoint ${key} -->
+<where you are; what was tried and ruled out; what is next; open questions>
+<!-- /ai-session-flow:checkpoint -->`;
+}
+function gitOut(root, args) {
+  try {
+    return execFileSync2("git", args, { cwd: root, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], windowsHide: true }).trim();
+  } catch {
+    return void 0;
+  }
+}
+function pushBranch(root, branch) {
+  const upstream = gitOut(root, ["rev-parse", "--abbrev-ref", `${branch}@{upstream}`]);
+  if (upstream && gitOut(root, ["rev-list", "--count", `${upstream}..${branch}`]) === "0") return "pushed \u2713 (up to date)";
+  try {
+    execFileSync2("git", upstream ? ["push", "origin", branch] : ["push", "-u", "origin", branch], {
+      cwd: root,
+      stdio: ["ignore", "pipe", "pipe"],
+      windowsHide: true
+    });
+    return "pushed \u2713";
+  } catch (e) {
+    const msg = String(e?.stderr ?? e?.message ?? e).trim().split(/\r?\n/).pop();
+    return `\u26A0\uFE0F push failed: ${msg}`;
+  }
+}
+function branchFacts(config, key, root, machine) {
+  if (!root) return [];
+  const ref = parseIssueRef(key);
+  const git = gitInfo(root);
+  if (!git?.branch || git.owner !== ref.owner || git.repo !== ref.repo || issueFromBranch(git.branch, config.branchPattern) !== ref.number) return [];
+  const push = pushBranch(git.root, git.branch);
+  const head = gitOut(git.root, ["rev-parse", "--short", "HEAD"]);
+  const dirty = gitOut(git.root, ["status", "--porcelain"])?.split(/\r?\n/).filter(Boolean).map((l) => l.slice(3)) ?? [];
+  return [
+    `- Branch: \`${git.branch}\` at \`${head ?? "?"}\` \u2014 ${push}`,
+    dirty.length ? `- \u26A0\uFE0F Uncommitted on ${machine}: ${dirty.slice(0, 20).map((d) => `\`${d}\``).join(", ")}${dirty.length > 20 ? ` and ${dirty.length - 20} more` : ""}` : "- No uncommitted changes."
+  ];
+}
+async function publishCheckpoint(config, project, s, key, issue, summary, at) {
+  const ref = parseIssueRef(key);
+  const marker = checkpointMarker(s);
+  const stage2 = issue.max === "abandoned" ? config.stages.abandoned : config.stages[issue.max];
+  const active = issue.active.length ? ` (active: ${issue.active.map((a) => config.stages[a]).join(", ")})` : "";
+  const body = [
+    marker,
+    `\u{1F9ED} **Checkpoint** \u2014 stage **${stage2}**${active} \xB7 ${at}`,
+    "",
+    `- Session: \`${sessionKey(s)}\``,
+    ...branchFacts(config, key, issue.root, s.machine),
+    "",
+    summary.trim()
+  ].join("\n");
+  const existing = await findComment(ref, marker);
+  if (existing) return updateComment(existing.id, body);
+  const item = await getOrAddItem(project, ref, [config.fields.session]);
+  return addCommentUrl(item.issueId, body);
+}
+
 // src/flush.ts
 function sessionConfig(s) {
-  return s.configPath ? parseConfig(readFileSync3(s.configPath, "utf8"), s.configPath) : loadConfig(s.cwd);
+  return s.configPath ? parseConfig(readFileSync4(s.configPath, "utf8"), s.configPath) : loadConfig(s.cwd);
 }
 function fieldNames(config) {
   const f = config.fields;
@@ -8095,6 +8235,14 @@ async function flushOnce(id, now = () => /* @__PURE__ */ new Date()) {
     const owner = [...outcomes.values()].find((o) => o.issueId === c.issueId);
     if (owner && !owner.plan.lost) await addComment(c.issueId, c.body);
   }
+  const published = /* @__PURE__ */ new Map();
+  for (const [key, o] of outcomes) {
+    const issue = snapshot.issues[key];
+    if (o.plan.lost || !issue.checkpoint) continue;
+    const view = o.plan.stages ? { ...issue, max: o.plan.stages.max, active: o.plan.stages.active } : issue;
+    await publishCheckpoint(config, project, snapshot, key, view, issue.checkpoint.summary, issue.checkpoint.at);
+    published.set(key, issue.checkpoint.at);
+  }
   const lost = [];
   updateSession(id, (s) => {
     if (!s) return s;
@@ -8123,6 +8271,7 @@ async function flushOnce(id, now = () => /* @__PURE__ */ new Date()) {
         issue.bind = void 0;
         issue.release = void 0;
       }
+      if (issue.checkpoint && published.get(key) === issue.checkpoint.at) issue.checkpoint = void 0;
     }
     if (!retryAt) s.attentionImmediate = false;
     s.flushedVersion = Math.max(s.flushedVersion, snapshot.version);
@@ -8135,7 +8284,7 @@ function sleep(ms) {
   return new Promise((r) => setTimeout(r, ms));
 }
 function pidFile(id) {
-  return join3(sessionsDir(), `${safeName(id)}.flush.pid`);
+  return join4(sessionsDir(), `${safeName(id)}.flush.pid`);
 }
 async function flushLoop(id) {
   for (let round = 0; round < 20; round++) {
@@ -8156,7 +8305,7 @@ function acquire(id) {
     closeSync2(openSync2(file, "wx"));
   } catch {
     try {
-      const pid = Number(readFileSync3(file, "utf8"));
+      const pid = Number(readFileSync4(file, "utf8"));
       if (pid && pid !== process.pid && isAlive(pid)) return false;
     } catch {
       return false;
@@ -8168,7 +8317,7 @@ function acquire(id) {
 function release(id) {
   const file = pidFile(id);
   try {
-    if (readFileSync3(file, "utf8") === String(process.pid)) unlinkSync2(file);
+    if (readFileSync4(file, "utf8") === String(process.pid)) unlinkSync2(file);
   } catch {
   }
 }
@@ -8200,69 +8349,6 @@ async function flushUntilClean(id) {
       await sleep(MIN_INTERVAL_MS * 2 ** failures);
     }
   }
-}
-
-// src/git.ts
-import { existsSync as existsSync3, readFileSync as readFileSync4, statSync as statSync2 } from "node:fs";
-import { dirname as dirname2, isAbsolute, join as join4, resolve as resolve2 } from "node:path";
-function gitInfo(path) {
-  let dir = resolve2(path);
-  try {
-    if (!statSync2(dir).isDirectory()) dir = dirname2(dir);
-  } catch {
-    dir = dirname2(dir);
-  }
-  for (; ; ) {
-    const dotGit = join4(dir, ".git");
-    if (existsSync3(dotGit)) return readGit(dir, dotGit);
-    const parent = dirname2(dir);
-    if (parent === dir) return void 0;
-    dir = parent;
-  }
-}
-function readGit(root, dotGit) {
-  let gitDir = dotGit;
-  let commonDir = dotGit;
-  try {
-    if (statSync2(dotGit).isFile()) {
-      const m = /^gitdir:\s*(.+)$/m.exec(readFileSync4(dotGit, "utf8"));
-      if (m) gitDir = isAbsolute(m[1].trim()) ? m[1].trim() : resolve2(root, m[1].trim());
-      const common = join4(gitDir, "commondir");
-      commonDir = existsSync3(common) ? resolve2(gitDir, readFileSync4(common, "utf8").trim()) : gitDir;
-    }
-  } catch {
-    return { root };
-  }
-  const info = { root };
-  try {
-    const head = readFileSync4(join4(gitDir, "HEAD"), "utf8").trim();
-    const m = /^ref:\s*refs\/heads\/(.+)$/.exec(head);
-    if (m) info.branch = m[1];
-  } catch {
-  }
-  try {
-    const config = readFileSync4(join4(commonDir, "config"), "utf8");
-    const url = originUrl(config);
-    const remote = url ? parseRemoteUrl(url) : void 0;
-    if (remote) Object.assign(info, remote);
-  } catch {
-  }
-  return info;
-}
-function originUrl(config) {
-  let inOrigin = false;
-  for (const line of config.split(/\r?\n/)) {
-    const section = /^\s*\[(.+)\]\s*$/.exec(line);
-    if (section) {
-      inOrigin = /^remote\s+"origin"$/.test(section[1].trim());
-      continue;
-    }
-    if (inOrigin) {
-      const m = /^\s*url\s*=\s*(.+?)\s*$/.exec(line);
-      if (m) return m[1];
-    }
-  }
-  return void 0;
 }
 
 // src/local.ts
@@ -8323,7 +8409,10 @@ function issueForGit(s, config, git, now) {
       const key = formatRef({ owner: git.owner, repo: git.repo, number });
       const issue = s.issues[key];
       if (!issue) requestBind(s, key, { force: false, comment: true }, now);
-      if (!issue || usable(issue)) return key;
+      if (!issue || usable(issue)) {
+        s.issues[key].root = git.root;
+        return key;
+      }
     }
   }
   return s.focus && usable(s.issues[s.focus]) ? s.focus : void 0;
@@ -8353,6 +8442,13 @@ function applyEffect(s, config, effect, git, now) {
   issue.active = progress.active;
   if (`${issue.max}|${issue.active.join(",")}` !== before) touch(s, now);
   return key;
+}
+function requestCheckpoint(s, key, summary, now) {
+  const issue = s.issues[key];
+  if (!usable(issue)) return false;
+  issue.checkpoint = { summary, at: now.toISOString() };
+  touch(s, now);
+  return true;
 }
 
 // src/commands.ts
@@ -8442,60 +8538,16 @@ async function abandon(id, issueText, cwd = process.cwd()) {
   return key;
 }
 async function checkpoint(id, issueText, summary, cwd = process.cwd()) {
-  const s = loadSession(id);
-  if (!s) throw new Error(`Session ${id} not found on this machine.`);
-  const key = resolveIssue(s, issueText, cwd);
-  const issue = s.issues[key];
-  const ref = parseIssueRef(key);
-  const config = sessionConfig(s);
-  const git = gitInfo(cwd);
-  const onIssueBranch = !!git?.branch && git.owner === ref.owner && issueFromBranch(git.branch, config.branchPattern) === ref.number;
-  const push = onIssueBranch ? pushBranch(git.root, git.branch) : "not on a branch of this issue, nothing pushed";
-  const head = onIssueBranch ? gitOut(git.root, ["rev-parse", "--short", "HEAD"]) : void 0;
-  const dirty = onIssueBranch ? gitOut(git.root, ["status", "--porcelain"])?.split(/\r?\n/).filter(Boolean).map((l) => l.slice(3)) : void 0;
-  const marker = `<!-- ai-session-flow:checkpoint session=${sessionKey(s)} -->`;
-  const lines = [
-    marker,
-    `\u{1F9ED} **Checkpoint** \u2014 stage **${config.stages[issue.max]}**${issue.active.length ? ` (active: ${issue.active.map((a) => config.stages[a]).join(", ")})` : ""} \xB7 ${(/* @__PURE__ */ new Date()).toISOString()}`,
-    "",
-    `- Session: \`${sessionKey(s)}\``
-  ];
-  if (onIssueBranch) {
-    lines.push(`- Branch: \`${git.branch}\` at \`${head ?? "?"}\` \u2014 ${push}`);
-    lines.push(dirty?.length ? `- \u26A0\uFE0F Uncommitted on ${s.machine}: ${dirty.slice(0, 20).map((d) => `\`${d}\``).join(", ")}${dirty.length > 20 ? ` and ${dirty.length - 20} more` : ""}` : "- No uncommitted changes.");
-  }
-  lines.push("", summary.trim());
-  const body = lines.join("\n");
-  const existing = await findComment(ref, marker);
-  let url;
-  if (existing) url = await updateComment(existing.id, body);
-  else {
-    const project = await getProject(config.project.owner, config.project.number);
-    const item = await getOrAddItem(project, ref, [config.fields.session]);
-    url = await addCommentUrl(item.issueId, body);
-  }
-  return { key, url, push };
-}
-function gitOut(root, args) {
-  try {
-    return execFileSync2("git", args, { cwd: root, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], windowsHide: true }).trim();
-  } catch {
-    return void 0;
-  }
-}
-function pushBranch(root, branch) {
-  const upstream = gitOut(root, ["rev-parse", "--abbrev-ref", `${branch}@{upstream}`]);
-  if (upstream) {
-    const ahead = gitOut(root, ["rev-list", "--count", `${upstream}..${branch}`]);
-    if (ahead === "0") return "pushed \u2713 (up to date)";
-  }
-  try {
-    execFileSync2("git", upstream ? ["push"] : ["push", "-u", "origin", branch], { cwd: root, stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
-    return "pushed \u2713";
-  } catch (e) {
-    const msg = String(e?.stderr ?? e?.message ?? e).trim().split(/\r?\n/).pop();
-    return `\u26A0\uFE0F push failed: ${msg}`;
-  }
+  let key = "";
+  const now = /* @__PURE__ */ new Date();
+  mutate(id, (s) => {
+    key = resolveIssue(s, issueText, cwd);
+    const git = gitInfo(cwd);
+    if (git) s.issues[key].root = git.root;
+    if (!requestCheckpoint(s, key, summary, now)) throw new Error(`${key} is not held by this session.`);
+  });
+  await flushAndCheck(id, key);
+  return key;
 }
 
 // src/sync.ts
@@ -8750,9 +8802,15 @@ function applyEvent(s, config, input, now) {
         setAttention(s, "waiting", now);
       }
       return;
-    case "Stop":
+    case "Stop": {
       setAttention(s, "waiting", now);
+      const markers = parseMarkers(input.last_assistant_message);
+      for (const key of markers.binds) requestBind(s, key, { force: false, comment: true }, now);
+      for (const c of markers.checkpoints) {
+        if (!requestCheckpoint(s, c.key, c.summary, now)) s.notices.push(`the checkpoint for ${c.key} was not published: this session does not hold that issue.`);
+      }
       return;
+    }
     case "SessionEnd":
       setAttention(s, "stopped", now, true);
       return;
@@ -8766,7 +8824,8 @@ function applyEvent(s, config, input, now) {
         const issue = key ? s.issues[key] : void 0;
         if (key && issue && before[key] !== void 0 && before[key] !== issue.max) {
           s.notices.push(
-            `the stage of ${key} is now ${config.stages[issue.max]}. Update the checkpoint (it also pushes the branch): ${cliCommand(scriptPath)} checkpoint --session ${s.id} --issue ${key} --body "<where you are; what was tried and ruled out; what is next; open questions>"`
+            `the stage of ${key} is now ${config.stages[issue.max]}. At the end of your final message of this turn, add this checkpoint block (a few lines; the plugin publishes it on the issue and pushes the branch, no command needed):
+${checkpointTemplate(key)}`
           );
         }
       }
@@ -8796,9 +8855,9 @@ function sessionStartContext(s, config, script) {
     `ai-session-flow tracks this session on the GitHub Project ${config.project.owner}/${config.project.number} (session id ${s.id}).`,
     bound.length ? `Bound issues: ${bound.map(([k, i]) => `${k} (${i.max})`).join(", ")}. Focus: ${s.focus ?? "none"}.` : "No issue is bound yet. Every session must be bound to at least one issue.",
     "Stages and attention are updated automatically from your tool calls. Working on a branch named after an issue (e.g. 42-slug) binds that issue.",
-    `To bind an issue explicitly (ask the person if it is unclear which one): ${cli} bind <owner/repo#N> --session ${s.id}`,
+    "To bind an issue explicitly (ask the person if it is unclear which one), write this line anywhere in your reply: <!-- ai-session-flow:bind owner/repo#N -->",
     `Stages the hooks cannot see are set explicitly, e.g. when validation is finished: ${cli} stage done --session ${s.id}`,
-    `When the stage changes you will be asked to update the checkpoint comment (${cli} checkpoint --session ${s.id} --body "..."): it lets another session or machine continue, and it pushes the branch.`,
+    "When the stage changes you will be asked to end your reply with a short checkpoint block; the plugin publishes it on the issue (so another session or machine can continue) and pushes the branch.",
     `Other commands: focus <issue>, abandon [<issue>], sync, status (always pass --session ${s.id}).`
   ];
   return lines.join("\n");
@@ -8890,7 +8949,7 @@ async function init(config, dryRun = false) {
 }
 
 // src/version.ts
-var VERSION = "0.3.0";
+var VERSION = "0.3.1";
 
 // src/cli.ts
 var HELP = `ai-session-flow ${VERSION} \u2014 track AI coding sessions on a GitHub Project board
@@ -8910,6 +8969,7 @@ Usage: ai-session-flow <command> [options]
   abandon [<issue>]                abandon the issue (default: branch or focus) and release the lock
   checkpoint [--issue <issue>] (--body <text> | --body-file <file>)
                                    rewrite this session's checkpoint comment and push the issue branch
+                                   (agents with the plugin write a checkpoint block in their reply instead)
   sync [--json]                    move merged work to validation, stop dead sessions (whole Project)
   status [--json]                  list the sessions on this machine
   flush [--loop]                   send the session's pending changes to GitHub
@@ -9034,9 +9094,7 @@ async function main(argv) {
     case "checkpoint": {
       const body = str(args.flags["body-file"]) ? readFileSync7(str(args.flags["body-file"]), "utf8") : str(args.flags.body);
       if (!body?.trim()) throw new Error("checkpoint needs --body or --body-file: where you are, what was tried, what is next, open questions.");
-      const r = await checkpoint(sessionId(args), str(args.flags.issue), body);
-      console.log(`checkpoint of ${r.key}: ${r.url}
-branch: ${r.push}`);
+      console.log(`checkpoint of ${await checkpoint(sessionId(args), str(args.flags.issue), body)} published`);
       return 0;
     }
     case "sync": {

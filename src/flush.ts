@@ -6,6 +6,7 @@ import { closeSync, openSync, readFileSync, unlinkSync, writeFileSync } from "no
 import { join } from "node:path";
 import { loadConfig, parseConfig, type Config } from "./config.js";
 import { parseIssueRef } from "./issue-ref.js";
+import { publishCheckpoint } from "./checkpoint.js";
 import { addComment, forwardColumn, getOrAddItem, getProject, writeFields, type FieldWrite, type FieldValues, type ProjectInfo } from "./project.js";
 import { isStage, stageOrder, type ProgressStage, type Stage } from "./stages.js";
 import { isAlive, loadSession, safeName, sessionKey, sessionsDir, updateSession, type IssueState, type SessionState } from "./state.js";
@@ -184,6 +185,17 @@ export async function flushOnce(id: string, now = () => new Date()): Promise<Flu
     if (owner && !owner.plan.lost) await addComment(c.issueId, c.body);
   }
 
+  // checkpoints written by the agent: publish the comment and push the issue branch
+  const published = new Map<string, string>();
+  for (const [key, o] of outcomes) {
+    const issue = snapshot.issues[key];
+    if (o.plan.lost || !issue.checkpoint) continue;
+    // after a bind settled in this pass, the stages are the merged ones
+    const view = o.plan.stages ? { ...issue, max: o.plan.stages.max, active: o.plan.stages.active } : issue;
+    await publishCheckpoint(config, project, snapshot, key, view, issue.checkpoint.summary, issue.checkpoint.at);
+    published.set(key, issue.checkpoint.at);
+  }
+
   const lost: string[] = [];
   updateSession(id, (s) => {
     if (!s) return s;
@@ -213,6 +225,8 @@ export async function flushOnce(id: string, now = () => new Date()): Promise<Flu
         issue.bind = undefined;
         issue.release = undefined;
       }
+      // a newer checkpoint written meanwhile stays queued
+      if (issue.checkpoint && published.get(key) === issue.checkpoint.at) issue.checkpoint = undefined;
     }
     if (!retryAt) s.attentionImmediate = false;
     s.flushedVersion = Math.max(s.flushedVersion, snapshot.version);

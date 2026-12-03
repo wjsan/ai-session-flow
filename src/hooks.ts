@@ -9,7 +9,8 @@ import { findAgentPid, listProcesses } from "./agent-process.js";
 import { flushLoop, flushOnce } from "./flush.js";
 import { syncIfDue } from "./sync.js";
 import { gitInfo } from "./git.js";
-import { applyEffect, setAttention, touch, usable } from "./local.js";
+import { applyEffect, requestBind, requestCheckpoint, setAttention, touch, usable } from "./local.js";
+import { checkpointTemplate, parseMarkers } from "./checkpoint.js";
 import { loadSession, newSession, updateSession, type SessionState } from "./state.js";
 import { readFileSync } from "node:fs";
 
@@ -22,6 +23,7 @@ export interface HookInput {
   tool_input?: Record<string, unknown>;
   notification_type?: string;
   reason?: string;
+  last_assistant_message?: string;
 }
 
 export interface HookOutput {
@@ -86,9 +88,16 @@ function applyEvent(s: SessionState, config: Config, input: HookInput, now: Date
         setAttention(s, "waiting", now);
       }
       return;
-    case "Stop":
+    case "Stop": {
       setAttention(s, "waiting", now);
+      // binds and checkpoints the agent wrote in its reply (no tool call, nothing to approve)
+      const markers = parseMarkers(input.last_assistant_message);
+      for (const key of markers.binds) requestBind(s, key, { force: false, comment: true }, now);
+      for (const c of markers.checkpoints) {
+        if (!requestCheckpoint(s, c.key, c.summary, now)) s.notices.push(`the checkpoint for ${c.key} was not published: this session does not hold that issue.`);
+      }
       return;
+    }
     case "SessionEnd":
       setAttention(s, "stopped", now, true);
       return;
@@ -103,8 +112,9 @@ function applyEvent(s: SessionState, config: Config, input: HookInput, now: Date
         if (key && issue && before[key] !== undefined && before[key] !== issue.max) {
           // the person (or another agent) may continue elsewhere: keep the checkpoint current (spec §8)
           s.notices.push(
-            `the stage of ${key} is now ${config.stages[issue.max]}. Update the checkpoint (it also pushes the branch): ` +
-              `${cliCommand(scriptPath)} checkpoint --session ${s.id} --issue ${key} --body "<where you are; what was tried and ruled out; what is next; open questions>"`,
+            `the stage of ${key} is now ${config.stages[issue.max]}. At the end of your final message of this turn, add this checkpoint block ` +
+              `(a few lines; the plugin publishes it on the issue and pushes the branch, no command needed):
+${checkpointTemplate(key)}`,
           );
         }
       }
@@ -140,9 +150,9 @@ function sessionStartContext(s: SessionState, config: Config, script: string): s
       ? `Bound issues: ${bound.map(([k, i]) => `${k} (${i.max})`).join(", ")}. Focus: ${s.focus ?? "none"}.`
       : "No issue is bound yet. Every session must be bound to at least one issue.",
     "Stages and attention are updated automatically from your tool calls. Working on a branch named after an issue (e.g. 42-slug) binds that issue.",
-    `To bind an issue explicitly (ask the person if it is unclear which one): ${cli} bind <owner/repo#N> --session ${s.id}`,
+    "To bind an issue explicitly (ask the person if it is unclear which one), write this line anywhere in your reply: <!-- ai-session-flow:bind owner/repo#N -->",
     `Stages the hooks cannot see are set explicitly, e.g. when validation is finished: ${cli} stage done --session ${s.id}`,
-    `When the stage changes you will be asked to update the checkpoint comment (${cli} checkpoint --session ${s.id} --body "..."): it lets another session or machine continue, and it pushes the branch.`,
+    "When the stage changes you will be asked to end your reply with a short checkpoint block; the plugin publishes it on the issue (so another session or machine can continue) and pushes the branch.",
     `Other commands: focus <issue>, abandon [<issue>], sync, status (always pass --session ${s.id}).`,
   ];
   return lines.join("\n");

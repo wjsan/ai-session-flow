@@ -60,3 +60,21 @@ test("leadingCd reads the folder a command starts in", () => {
   assert.equal(leadingCd("cd repo; make"), "repo");
   assert.equal(leadingCd("npm test"), undefined);
 });
+
+test("parseMarkers reads binds and checkpoint blocks from a reply", async () => {
+  const { parseMarkers, checkpointTemplate } = await import("../src/checkpoint.js");
+  const reply = [
+    "Done. Opened the PR.",
+    "<!-- ai-session-flow:bind acme/svc#12 -->",
+    "<!-- ai-session-flow:checkpoint acme/svc#12 -->",
+    "Where: PR open. Tried: X, ruled out Y. Next: review.",
+    "<!-- /ai-session-flow:checkpoint -->",
+    "<!-- ai-session-flow:checkpoint acme/app#3 -->   <!-- /ai-session-flow:checkpoint -->",
+  ].join("\n");
+  const m = parseMarkers(reply);
+  assert.deepEqual(m.binds, ["acme/svc#12"]);
+  assert.deepEqual(m.checkpoints, [{ key: "acme/svc#12", summary: "Where: PR open. Tried: X, ruled out Y. Next: review." }]);
+  assert.deepEqual(parseMarkers(undefined), { binds: [], checkpoints: [] });
+  // the template the agent is given is itself parseable once filled
+  assert.equal(parseMarkers(checkpointTemplate("a/b#1").replace(/<where[^>]*>/, "ok")).checkpoints[0].summary, "ok");
+});
