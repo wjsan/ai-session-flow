@@ -5,10 +5,10 @@
   "license": "MIT",
   "type": "module",
   "bin": {
-    "ai-session-flow": "dist/src/cli.js"
+    "ai-session-flow": "plugins/claude-code/dist/ai-session-flow.mjs"
   },
   "files": [
-    "dist/src"
+    "plugins/claude-code/dist/ai-session-flow.mjs"
   ],
   "engines": {
     "node": ">=20"
@@ -16,7 +16,6 @@
   "scripts": {
     "build": "tsc -p .",
     "test": "tsc -p . && node --test dist/test/unit.test.js dist/test/m2.test.js dist/test/m3.test.js",
-    "prepare": "tsc -p .",
     "bundle": "node scripts/bundle.mjs"
   },
   "repository": {
