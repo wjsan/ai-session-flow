@@ -26,18 +26,25 @@ test("version matches package.json", () => {
   assert.equal(VERSION, pkg.version);
 });
 
-test("classifyTool maps edits, runs and pull requests", () => {
-  const p = compilePatterns({ run: ["\\bprs-dev\\b"] });
-  assert.deepEqual(classifyTool("Edit", { file_path: "/r/a.ts" }, p), { kind: "edit", path: "/r/a.ts" });
-  assert.deepEqual(classifyTool("NotebookEdit", { notebook_path: "/r/n.ipynb" }, p), { kind: "edit", path: "/r/n.ipynb" });
-  assert.equal(classifyTool("Bash", { command: "npm test" }, p)?.kind, "run");
-  assert.equal(classifyTool("PowerShell", { command: "dotnet build -c Release" }, p)?.kind, "run");
-  assert.equal(classifyTool("Bash", { command: "prs-dev flash pedal" }, p)?.kind, "run");
-  assert.equal(classifyTool("Bash", { command: "gh pr create --base main" }, p)?.kind, "review");
-  assert.equal(classifyTool("Bash", { command: "git status && ls" }, p), undefined);
-  assert.equal(classifyTool("Bash", { command: "gh issue view 3" }, p), undefined);
-  assert.equal(classifyTool("Bash", { command: 'node "/x/ai-session-flow.mjs" bind 3' }, p), undefined);
-  assert.equal(classifyTool("Read", { file_path: "/r/a.ts" }, p), undefined);
+test("classifyTool maps edits, runs, commits and pull requests", () => {
+  const p = compilePatterns({ run: [String.raw`\bprs-dev\b`] });
+  const kinds = (tool: string, input: Record<string, unknown>) => classifyTool(tool, input, p).map((e) => e.kind);
+  assert.deepEqual(classifyTool("Edit", { file_path: "/r/a.ts" }, p), [{ kind: "edit", path: "/r/a.ts" }]);
+  assert.deepEqual(classifyTool("NotebookEdit", { notebook_path: "/r/n.ipynb" }, p), [{ kind: "edit", path: "/r/n.ipynb" }]);
+  assert.deepEqual(kinds("Bash", { command: "npm test" }), ["run"]);
+  assert.deepEqual(kinds("PowerShell", { command: "dotnet build -c Release" }), ["run"]);
+  assert.deepEqual(kinds("Bash", { command: "prs-dev flash pedal" }), ["run"]);
+  assert.deepEqual(kinds("Bash", { command: "gh pr create --base main" }), ["review"]);
+  assert.deepEqual(kinds("Bash", { command: "git status && ls" }), []);
+  assert.deepEqual(kinds("Bash", { command: "gh issue view 3" }), []);
+  assert.deepEqual(kinds("Bash", { command: 'node "/x/ai-session-flow.mjs" bind 3' }), []);
+  assert.deepEqual(kinds("Bash", { command: "ai-session-flow status" }), []);
+  assert.deepEqual(kinds("Read", { file_path: "/r/a.ts" }), []);
+  // a repository whose name contains the tool's name still counts (seen in a real session)
+  const real = 'cd /d/projetos/ai-session-flow-sandbox && git add teste.txt && git commit -q -m "x" && git push -u origin 2-teste-real && gh pr create --title t --body "Refs #2"';
+  assert.deepEqual(kinds("Bash", { command: real }), ["edit", "review"]);
+  const cwd = classifyTool("Bash", { command: real }, p)[1];
+  assert.equal(cwd.kind === "review" && cwd.cwd, process.platform === "win32" ? "D:/projetos/ai-session-flow-sandbox" : "/d/projetos/ai-session-flow-sandbox");
 });
 
 test("stageForEffect: run is experimentation before code changes, testing after, nothing past review", () => {

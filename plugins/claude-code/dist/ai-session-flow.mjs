@@ -8334,29 +8334,39 @@ var DEFAULT_RUN_PATTERNS = [
   String.raw`\.(exe|sh|ps1|bat|cmd)\b`
 ];
 var DEFAULT_REVIEW_PATTERNS = [String.raw`\bgh\s+pr\s+create\b`];
+var DEFAULT_COMMIT_PATTERNS = [String.raw`\bgit\s+(-C\s+\S+\s+)?commit\b`];
+var SELF = /ai-session-flow\.mjs|\bai-session-flow\s+(init|start|bind|focus|stage|attention|abandon|status|flush|hook|hook-flush|help|version)\b/;
 var EDIT_TOOLS = /* @__PURE__ */ new Set(["Edit", "Write", "MultiEdit", "NotebookEdit"]);
 var SHELL_TOOLS = /* @__PURE__ */ new Set(["Bash", "PowerShell"]);
 function compilePatterns(extra = {}) {
   const compile = (list) => list.map((p) => new RegExp(p, "i"));
   return {
     run: compile([...DEFAULT_RUN_PATTERNS, ...extra.run ?? []]),
-    review: compile([...DEFAULT_REVIEW_PATTERNS, ...extra.review ?? []])
+    review: compile([...DEFAULT_REVIEW_PATTERNS, ...extra.review ?? []]),
+    commit: compile(DEFAULT_COMMIT_PATTERNS)
   };
 }
+function leadingCd(command) {
+  const m = /^\s*(?:cd|Set-Location|pushd)\s+("([^"]+)"|'([^']+)'|(\S+))\s*(?:&&|;)/i.exec(command);
+  const dir = m?.[2] ?? m?.[3] ?? m?.[4];
+  if (!dir) return void 0;
+  return process.platform === "win32" ? dir.replace(/^\/([a-zA-Z])(\/|$)/, (_, d) => `${d.toUpperCase()}:/`) : dir;
+}
 function classifyTool(toolName, input, patterns) {
-  if (!input) return void 0;
+  if (!input) return [];
   if (EDIT_TOOLS.has(toolName)) {
     const path = input.file_path ?? input.notebook_path;
-    return typeof path === "string" ? { kind: "edit", path } : void 0;
+    return typeof path === "string" ? [{ kind: "edit", path }] : [];
   }
-  if (SHELL_TOOLS.has(toolName)) {
-    const command = input.command;
-    if (typeof command !== "string") return void 0;
-    if (/ai-session-flow/.test(command)) return void 0;
-    if (patterns.review.some((r) => r.test(command))) return { kind: "review", command };
-    if (patterns.run.some((r) => r.test(command))) return { kind: "run", command };
-  }
-  return void 0;
+  if (!SHELL_TOOLS.has(toolName)) return [];
+  const command = input.command;
+  if (typeof command !== "string" || SELF.test(command)) return [];
+  const cwd = leadingCd(command);
+  const effects = [];
+  if (patterns.commit.some((r) => r.test(command))) effects.push({ kind: "edit", path: cwd ?? "" });
+  if (patterns.run.some((r) => r.test(command))) effects.push({ kind: "run", command, cwd });
+  if (patterns.review.some((r) => r.test(command))) effects.push({ kind: "review", command, cwd });
+  return effects;
 }
 
 // src/hooks.ts
@@ -8417,10 +8427,11 @@ function applyEvent(s, config, input, now) {
       return;
     case "PostToolUse": {
       setAttention(s, "working", now);
-      const effect = classifyTool(input.tool_name ?? "", input.tool_input, compilePatterns(config.classify));
-      if (!effect) return;
-      const where = effect.kind === "edit" ? effect.path : input.cwd ?? s.cwd;
-      applyEffect(s, config, effect, gitInfo(where), now);
+      const shellCwd = input.cwd ?? s.cwd;
+      for (const effect of classifyTool(input.tool_name ?? "", input.tool_input, compilePatterns(config.classify))) {
+        const where = effect.kind === "edit" ? effect.path || shellCwd : effect.cwd ?? shellCwd;
+        applyEffect(s, config, effect, gitInfo(where), now);
+      }
       return;
     }
     default:
@@ -8461,7 +8472,7 @@ async function handleFlushHook(input) {
     await flushOnce(s.id);
     return;
   }
-  if (s.version !== s.flushedVersion) await flushLoop(s.id);
+  await flushLoop(s.id);
 }
 
 // src/init.ts
@@ -8524,7 +8535,7 @@ async function init(config, dryRun = false) {
 }
 
 // src/version.ts
-var VERSION = "0.2.1";
+var VERSION = "0.2.2";
 
 // src/cli.ts
 var HELP = `ai-session-flow ${VERSION} \u2014 track AI coding sessions on a GitHub Project board

@@ -89,10 +89,11 @@ function applyEvent(s: SessionState, config: Config, input: HookInput, now: Date
       return;
     case "PostToolUse": {
       setAttention(s, "working", now);
-      const effect = classifyTool(input.tool_name ?? "", input.tool_input, compilePatterns(config.classify));
-      if (!effect) return;
-      const where = effect.kind === "edit" ? effect.path : (input.cwd ?? s.cwd);
-      applyEffect(s, config, effect, gitInfo(where), now);
+      const shellCwd = input.cwd ?? s.cwd;
+      for (const effect of classifyTool(input.tool_name ?? "", input.tool_input, compilePatterns(config.classify))) {
+        const where = effect.kind === "edit" ? effect.path || shellCwd : (effect.cwd ?? shellCwd);
+        applyEffect(s, config, effect, gitInfo(where), now);
+      }
       return;
     }
     default:
@@ -144,5 +145,7 @@ export async function handleFlushHook(input: HookInput): Promise<void> {
     await flushOnce(s.id);
     return;
   }
-  if (s.version !== s.flushedVersion) await flushLoop(s.id);
+  // No dirty check here: this hook runs in parallel with the synchronous one, which may not have
+  // written the change yet. The flusher waits a moment, then exits at once if there is nothing to send.
+  await flushLoop(s.id);
 }
