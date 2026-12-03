@@ -9,7 +9,7 @@ import { findAgentPid, listProcesses } from "./agent-process.js";
 import { flushLoop, flushOnce } from "./flush.js";
 import { syncIfDue } from "./sync.js";
 import { gitInfo } from "./git.js";
-import { applyEffect, queueCard, requestBind, setAttention, touch, usable } from "./local.js";
+import { applyEffect, issueInPrompt, queueCard, requestBind, setAttention, touch, usable } from "./local.js";
 import { oneLine, parseBindMarkers, summarize } from "./card.js";
 import { loadSession, newSession, updateSession, type SessionState } from "./state.js";
 import { readFileSync } from "node:fs";
@@ -81,6 +81,12 @@ function applyEvent(s: SessionState, config: Config, input: HookInput, now: Date
     case "UserPromptSubmit":
       setAttention(s, "working", now);
       s.lastPrompt = oneLine(input.prompt) ?? s.lastPrompt;
+      // the person names the issue: bind it while the session has none
+      if (!Object.values(s.issues).some(usable)) {
+        const g = gitInfo(input.cwd ?? s.cwd);
+        const key = issueInPrompt(input.prompt, g?.owner && g.repo ? { owner: g.owner, repo: g.repo } : undefined, config);
+        if (key) requestBind(s, key, { force: false, comment: true }, now);
+      }
       return;
     case "PermissionRequest":
       setAttention(s, "waiting", now);
@@ -142,8 +148,8 @@ function sessionStartContext(s: SessionState, config: Config, script: string): s
     bound.length
       ? `Bound issues: ${bound.map(([k, i]) => `${k} (${i.max})`).join(", ")}. Focus: ${s.focus ?? "none"}.`
       : "No issue is bound yet. Every session must be bound to at least one issue.",
-    "Stages and attention are updated automatically from your tool calls. Working on a branch named after an issue (e.g. 42-slug) binds that issue.",
-    "To bind an issue explicitly (ask the person if it is unclear which one), write this line anywhere in your reply: <!-- ai-session-flow:bind owner/repo#N -->",
+    "Stages and attention are updated automatically from your tool calls. An issue is bound when you switch to or work on a branch named after it (e.g. 42-slug), or when the person names it in a prompt (#N, owner/repo#N or its URL) while none is bound.",
+    "If it is unclear which issue the work is for, ask the person. Never write tracking markers or tracking notes in your replies.",
     `Stages the hooks cannot see are set explicitly, e.g. when validation is finished: ${cli} stage done --session ${s.id}`,
     "When the stage advances, the plugin updates a single status card on the issue (stage, branch, the last request and your last reply) and pushes the issue branch, so another session or machine can continue. Nothing to do on your side: end your turns with a clear summary of where you are and what is next.",
     `Other commands: focus <issue>, abandon [<issue>], sync, status (always pass --session ${s.id}).`,

@@ -96,6 +96,7 @@ export function tracksRepo(config: Config, owner: string, repo: string): boolean
 
 /** Stage a tool effect leads to, given how far the issue got. */
 export function stageForEffect(issue: IssueState, effect: ToolEffect): ProgressStage | undefined {
+  if (effect.kind === "switch") return undefined; // switching to a branch only binds its issue
   if (effect.kind === "edit") return "implementation";
   if (effect.kind === "review") return "review";
   // run: past review, running things is part of review/validation work
@@ -142,4 +143,18 @@ export function queueCard(
   issue.card = card;
   touch(s, now);
   return true;
+}
+
+/**
+ * First issue the person names in a prompt: an issue URL, owner/repo#N, or #N of the
+ * current repository. Only issues of repositories the Project tracks.
+ */
+export function issueInPrompt(prompt: string | undefined, here: { owner: string; repo: string } | undefined, config: Config): string | undefined {
+  if (!prompt) return undefined;
+  const found: { owner: string; repo: string; number: number }[] = [];
+  for (const m of prompt.matchAll(/github\.com\/([\w.-]+)\/([\w.-]+)\/issues\/(\d+)/g)) found.push({ owner: m[1], repo: m[2], number: Number(m[3]) });
+  for (const m of prompt.matchAll(/(?<![\w/])([\w.-]+)\/([\w.-]+)#(\d+)\b/g)) found.push({ owner: m[1], repo: m[2], number: Number(m[3]) });
+  if (here) for (const m of prompt.matchAll(/(?<![\w/#])#(\d+)\b/g)) found.push({ ...here, number: Number(m[1]) });
+  const first = found.find((r) => tracksRepo(config, r.owner, r.repo));
+  return first ? formatRef(first) : undefined;
 }

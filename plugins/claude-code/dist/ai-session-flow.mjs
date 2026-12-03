@@ -7709,12 +7709,15 @@ function parseBindMarkers(text) {
   if (!text) return [];
   return [...text.matchAll(BIND)].map((m) => formatRef(parseIssueRef(m[1])));
 }
-function gitOut(root, args) {
+function gitRaw(root, args) {
   try {
-    return execFileSync2("git", args, { cwd: root, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], windowsHide: true }).trim();
+    return execFileSync2("git", args, { cwd: root, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
   } catch {
     return void 0;
   }
+}
+function gitOut(root, args) {
+  return gitRaw(root, args)?.trim();
 }
 function pushBranch(root, branch) {
   const upstream = gitOut(root, ["rev-parse", "--abbrev-ref", `${branch}@{upstream}`]);
@@ -7737,7 +7740,7 @@ function branchLine(config, ref, root, machine) {
   if (!git?.branch || git.owner !== ref.owner || git.repo !== ref.repo || issueFromBranch(git.branch, config.branchPattern) !== ref.number) return void 0;
   const push = pushBranch(git.root, git.branch);
   const head = gitOut(git.root, ["rev-parse", "--short", "HEAD"]);
-  const dirty = gitOut(git.root, ["status", "--porcelain"])?.split(/\r?\n/).filter(Boolean).map((l) => l.slice(3)) ?? [];
+  const dirty = gitRaw(git.root, ["status", "--porcelain"])?.split(/\r?\n/).filter(Boolean).map((l) => l.slice(3)) ?? [];
   const parts = [`branch \`${git.branch}\` @ \`${head ?? "?"}\``, push];
   if (dirty.length) parts.push(`\u26A0\uFE0F uncommitted on ${machine}: ${dirty.slice(0, 8).map((d) => `\`${d}\``).join(", ")}${dirty.length > 8 ? ` +${dirty.length - 8}` : ""}`);
   return parts.join(" \xB7 ");
@@ -8446,6 +8449,7 @@ function tracksRepo(config, owner, repo) {
   return owner.toLowerCase() === config.project.owner.toLowerCase();
 }
 function stageForEffect(issue, effect) {
+  if (effect.kind === "switch") return void 0;
   if (effect.kind === "edit") return "implementation";
   if (effect.kind === "review") return "review";
   const max = issue.max === "abandoned" ? "planning" : issue.max;
@@ -8481,6 +8485,15 @@ function queueCard(s, key, u, now) {
   issue.card = card;
   touch(s, now);
   return true;
+}
+function issueInPrompt(prompt, here2, config) {
+  if (!prompt) return void 0;
+  const found = [];
+  for (const m of prompt.matchAll(/github\.com\/([\w.-]+)\/([\w.-]+)\/issues\/(\d+)/g)) found.push({ owner: m[1], repo: m[2], number: Number(m[3]) });
+  for (const m of prompt.matchAll(/(?<![\w/])([\w.-]+)\/([\w.-]+)#(\d+)\b/g)) found.push({ owner: m[1], repo: m[2], number: Number(m[3]) });
+  if (here2) for (const m of prompt.matchAll(/(?<![\w/#])#(\d+)\b/g)) found.push({ ...here2, number: Number(m[1]) });
+  const first = found.find((r) => tracksRepo(config, r.owner, r.repo));
+  return first ? formatRef(first) : void 0;
 }
 
 // src/commands.ts
@@ -8744,7 +8757,15 @@ var DEFAULT_RUN_PATTERNS = [
   String.raw`\.(exe|sh|ps1|bat|cmd)\b`
 ];
 var DEFAULT_REVIEW_PATTERNS = [String.raw`\bgh\s+pr\s+create\b`];
-var DEFAULT_COMMIT_PATTERNS = [String.raw`\bgit\s+(-C\s+\S+\s+)?commit\b`];
+var DEFAULT_COMMIT_PATTERNS = [
+  String.raw`\bgit\s+(-C\s+\S+\s+)?commit\b`,
+  // redirection to a file (not 2>&1, not /dev/null or $null)
+  String.raw`(^|[^\d&>])>>?\s*(?!&|/dev/null\b|\$null\b|nul\b)["']?[\w.~/\\-]`,
+  String.raw`\b(sed|perl)\s+(-\w+\s+)*-i`,
+  String.raw`\|\s*tee\b`,
+  String.raw`\b(Set-Content|Add-Content|Out-File)\b`
+];
+var DEFAULT_SWITCH_PATTERNS = [String.raw`\bgit\s+(-C\s+\S+\s+)?(checkout|switch)\b`, String.raw`\bgh\s+issue\s+develop\b`];
 var SELF = /ai-session-flow\.mjs|\bai-session-flow\s+(init|start|bind|focus|stage|attention|abandon|status|flush|hook|hook-flush|help|version)\b/;
 var EDIT_TOOLS = /* @__PURE__ */ new Set(["Edit", "Write", "MultiEdit", "NotebookEdit"]);
 var SHELL_TOOLS = /* @__PURE__ */ new Set(["Bash", "PowerShell"]);
@@ -8753,7 +8774,8 @@ function compilePatterns(extra = {}) {
   return {
     run: compile([...DEFAULT_RUN_PATTERNS, ...extra.run ?? []]),
     review: compile([...DEFAULT_REVIEW_PATTERNS, ...extra.review ?? []]),
-    commit: compile(DEFAULT_COMMIT_PATTERNS)
+    commit: compile(DEFAULT_COMMIT_PATTERNS),
+    switch: compile(DEFAULT_SWITCH_PATTERNS)
   };
 }
 function leadingCd(command) {
@@ -8773,6 +8795,7 @@ function classifyTool(toolName, input, patterns) {
   if (typeof command !== "string" || SELF.test(command)) return [];
   const cwd = leadingCd(command);
   const effects = [];
+  if (patterns.switch.some((r) => r.test(command))) effects.push({ kind: "switch", cwd });
   if (patterns.commit.some((r) => r.test(command))) effects.push({ kind: "edit", path: cwd ?? "" });
   if (patterns.run.some((r) => r.test(command))) effects.push({ kind: "run", command, cwd });
   if (patterns.review.some((r) => r.test(command))) effects.push({ kind: "review", command, cwd });
@@ -8822,6 +8845,11 @@ function applyEvent(s, config, input, now) {
     case "UserPromptSubmit":
       setAttention(s, "working", now);
       s.lastPrompt = oneLine(input.prompt) ?? s.lastPrompt;
+      if (!Object.values(s.issues).some(usable)) {
+        const g = gitInfo(input.cwd ?? s.cwd);
+        const key = issueInPrompt(input.prompt, g?.owner && g.repo ? { owner: g.owner, repo: g.repo } : void 0, config);
+        if (key) requestBind(s, key, { force: false, comment: true }, now);
+      }
       return;
     case "PermissionRequest":
       setAttention(s, "waiting", now);
@@ -8875,8 +8903,8 @@ function sessionStartContext(s, config, script) {
   const lines = [
     `ai-session-flow tracks this session on the GitHub Project ${config.project.owner}/${config.project.number} (session id ${s.id}).`,
     bound.length ? `Bound issues: ${bound.map(([k, i]) => `${k} (${i.max})`).join(", ")}. Focus: ${s.focus ?? "none"}.` : "No issue is bound yet. Every session must be bound to at least one issue.",
-    "Stages and attention are updated automatically from your tool calls. Working on a branch named after an issue (e.g. 42-slug) binds that issue.",
-    "To bind an issue explicitly (ask the person if it is unclear which one), write this line anywhere in your reply: <!-- ai-session-flow:bind owner/repo#N -->",
+    "Stages and attention are updated automatically from your tool calls. An issue is bound when you switch to or work on a branch named after it (e.g. 42-slug), or when the person names it in a prompt (#N, owner/repo#N or its URL) while none is bound.",
+    "If it is unclear which issue the work is for, ask the person. Never write tracking markers or tracking notes in your replies.",
     `Stages the hooks cannot see are set explicitly, e.g. when validation is finished: ${cli} stage done --session ${s.id}`,
     "When the stage advances, the plugin updates a single status card on the issue (stage, branch, the last request and your last reply) and pushes the issue branch, so another session or machine can continue. Nothing to do on your side: end your turns with a clear summary of where you are and what is next.",
     `Other commands: focus <issue>, abandon [<issue>], sync, status (always pass --session ${s.id}).`
@@ -8970,7 +8998,7 @@ async function init(config, dryRun = false) {
 }
 
 // src/version.ts
-var VERSION = "0.3.2";
+var VERSION = "0.3.3";
 
 // src/cli.ts
 var HELP = `ai-session-flow ${VERSION} \u2014 track AI coding sessions on a GitHub Project board

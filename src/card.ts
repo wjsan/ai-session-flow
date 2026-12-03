@@ -116,12 +116,16 @@ export function parseBindMarkers(text: string | undefined): string[] {
 
 // ---- git facts and push ----------------------------------------------------------
 
-function gitOut(root: string, args: string[]): string | undefined {
+function gitRaw(root: string, args: string[]): string | undefined {
   try {
-    return execFileSync("git", args, { cwd: root, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], windowsHide: true }).trim();
+    return execFileSync("git", args, { cwd: root, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
   } catch {
     return undefined;
   }
+}
+
+function gitOut(root: string, args: string[]): string | undefined {
+  return gitRaw(root, args)?.trim();
 }
 
 /** Pushes the branch (setting the upstream the first time); commits nothing. Returns a short status. */
@@ -148,7 +152,8 @@ export function branchLine(config: Config, ref: IssueRef, root: string | undefin
   if (!git?.branch || git.owner !== ref.owner || git.repo !== ref.repo || issueFromBranch(git.branch, config.branchPattern) !== ref.number) return undefined;
   const push = pushBranch(git.root, git.branch);
   const head = gitOut(git.root, ["rev-parse", "--short", "HEAD"]);
-  const dirty = gitOut(git.root, ["status", "--porcelain"])?.split(/\r?\n/).filter(Boolean).map((l) => l.slice(3)) ?? [];
+  // not trimmed: a porcelain line starts with a status column that may be a space (" M file")
+  const dirty = gitRaw(git.root, ["status", "--porcelain"])?.split(/\r?\n/).filter(Boolean).map((l) => l.slice(3)) ?? [];
   const parts = [`branch \`${git.branch}\` @ \`${head ?? "?"}\``, push];
   if (dirty.length) parts.push(`⚠️ uncommitted on ${machine}: ${dirty.slice(0, 8).map((d) => `\`${d}\``).join(", ")}${dirty.length > 8 ? ` +${dirty.length - 8}` : ""}`);
   return parts.join(" · ");

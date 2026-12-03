@@ -92,3 +92,31 @@ test("summarize keeps the first paragraphs of a reply", async () => {
   assert.ok(s.length <= 702 && s.endsWith(" …"));
   assert.equal(oneLine("  a\n  b  "), "a b");
 });
+
+test("shell writes count as edits, branch switches only bind", async () => {
+  const { classifyTool, compilePatterns } = await import("../src/classify.js");
+  const p = compilePatterns();
+  const kinds = (command: string) => classifyTool("Bash", { command }, p).map((e) => e.kind);
+  // seen in a real session: a file written with echo, then node
+  assert.deepEqual(kinds('echo "card editado" >> card.txt && cat card.txt && node -e "console.log(1)"'), ["edit", "run"]);
+  assert.deepEqual(kinds("sed -i 's/a/b/' x.txt"), ["edit"]);
+  assert.deepEqual(kinds("Set-Content -Path a.txt -Value x"), ["edit"]);
+  assert.deepEqual(kinds("echo x | tee out.log"), ["edit"]);
+  assert.deepEqual(kinds("git status > /dev/null 2>&1"), []);
+  assert.deepEqual(kinds("ls 2>&1"), []);
+  assert.deepEqual(kinds("Get-ChildItem > $null"), []);
+  assert.deepEqual(kinds("git checkout 9-card && ls"), ["switch"]);
+  assert.deepEqual(kinds("gh issue develop 9 --checkout"), ["switch"]);
+});
+
+test("issueInPrompt finds the issue the person names", async () => {
+  const { issueInPrompt } = await import("../src/local.js");
+  const config = parseConfig("project: { owner: acme, number: 1 }", "x.yml");
+  const here = { owner: "acme", repo: "svc" };
+  assert.equal(issueInPrompt("vamos trabalhar na #9", here, config), "acme/svc#9");
+  assert.equal(issueInPrompt("veja acme/app#3 e #9", here, config), "acme/app#3");
+  assert.equal(issueInPrompt("https://github.com/acme/app/issues/12 por favor", undefined, config), "acme/app#12");
+  assert.equal(issueInPrompt("other/repo#4", here, config), undefined); // not a tracked repository
+  assert.equal(issueInPrompt("cor #fff e item 9", undefined, config), undefined);
+  assert.equal(issueInPrompt(undefined, here, config), undefined);
+});

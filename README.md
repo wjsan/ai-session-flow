@@ -67,12 +67,13 @@ The plugin brings its own copy of the CLI (Node.js 20+ is still required). It ac
 | Prompt sent, tool finished | Attention 🟢 working. |
 | Permission requested, end of turn, idle | Attention 🟡 waiting (after the debounce). |
 | Session end | Attention ⚪ stopped. |
-| File edited in a git repository | Stage implementation. |
+| File edited in a git repository (edit tools, shell redirections, `sed -i`, commits) | Stage implementation. |
 | Build, test or run command | Stage experimentation before any code change, testing after. |
 | `gh pr create` | Stage review. |
-| Work on a branch named `<issue>-slug` | Binds that issue (repositories of the Project owner, or `repos` in the config). |
+| Switch to or work on a branch named `<issue>-slug` | Binds that issue (repositories of the Project owner, or `repos` in the config). |
+| Your prompt names an issue (`#N`, `owner/repo#N`, URL) while none is bound | Binds that issue. |
 
-Each issue gets **one status card** comment, kept current by the plugin: stage, session, branch (pushed by the plugin; nothing is committed), the last request and the agent's last reply, and a short history. It is updated when the stage advances or a session takes the issue, edited in place while it is the last comment, and posted again at the bottom (the old one minimized as outdated) when people commented after it or when the issue is ready to validate, so it never piles up. The agent writes nothing extra: no chat noise, no extra tokens. Note that the card quotes your last request and the agent's last reply on the issue. To bind an issue by hand, the agent writes a `<!-- ai-session-flow:bind owner/repo#N -->` line in its reply.
+Each issue gets **one status card** comment, kept current by the plugin: stage, session, branch (pushed by the plugin; nothing is committed), the last request and the agent's last reply, and a short history. It is updated when the stage advances or a session takes the issue, edited in place while it is the last comment, and posted again at the bottom (the old one minimized as outdated) when people commented after it or when the issue is ready to validate, so it never piles up. The agent writes nothing extra: no chat noise, no extra tokens. Note that the card quotes your last request and the agent's last reply on the issue. An issue is bound when the session switches to or works on a branch named after it, or when you name it in a prompt (`#N`, `owner/repo#N` or its URL) while none is bound.
 
 At session start the plugin also runs **sync** (at most every 5 minutes): work merged into the validation branch moves from review to validation — after the release, with `ready: release-after-merge` — and sessions that died become ⚪. Run `ai-session-flow sync` to do it by hand.
 
