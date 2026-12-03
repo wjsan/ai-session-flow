@@ -100,6 +100,14 @@ export function planIssue(
   }
   if (max === "abandoned") return plan;
 
+  // The board may be ahead (sync moved the issue to validation from another machine or
+  // from the scheduled workflow): the shown stage never goes back, so follow it.
+  const onBoard = stageFromName(config, remote[f.stage]);
+  if (!issue.bind && onBoard && onBoard !== "abandoned" && stageOrder(onBoard) > stageOrder(max)) {
+    max = onBoard;
+    plan.stages = { max, active: [max] };
+  }
+
   if (remote[f.stage] !== config.stages[max]) plan.set[f.stage] = config.stages[max];
 
   const attention = config.attention[s.attention];
@@ -219,8 +227,8 @@ export async function flushOnce(id: string, now = () => new Date()): Promise<Flu
         if (s.focus === key) s.focus = undefined;
         continue;
       }
-      if (o.plan.stages && issue.bind) {
-        // keep local progress made while the bind was pending
+      if (o.plan.stages && (issue.bind || issue.max !== "abandoned")) {
+        // keep local progress made meanwhile (e.g. while a bind was pending)
         const local = issue.max === "abandoned" ? "planning" : issue.max;
         if (stageOrder(o.plan.stages.max) >= stageOrder(local)) {
           issue.max = o.plan.stages.max;

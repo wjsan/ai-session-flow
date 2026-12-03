@@ -134,3 +134,17 @@ test("a session that ended does not hold the issue", async () => {
   assert.equal(plan.lost, undefined);
   assert.equal(plan.set["Session"], sessionKey(s));
 });
+
+test("a session follows the board when sync moved the issue ahead", async () => {
+  const { planIssue } = await import("../src/flush.js");
+  const { newSession, sessionKey } = await import("../src/state.js");
+  const config = parseConfig("project: { owner: acme, number: 1 }", "x.yml");
+  const s = newSession("claude-code", "s7", "/w", "x.yml");
+  const now = new Date("2026-12-03T12:00:00Z");
+  s.lastActivity = now.toISOString();
+  const issue = { max: "review" as const, active: ["review" as const] };
+  const remote = { Session: sessionKey(s), "Session stage": "Validation", "Session attention": "🟢 Working", "Session heartbeat": now.toISOString() };
+  const plan = planIssue(config, s, "acme/svc#1", issue, remote, undefined, now);
+  assert.equal(plan.set["Session stage"], undefined); // never written back to Review
+  assert.deepEqual(plan.stages, { max: "validation", active: ["validation"] });
+});

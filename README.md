@@ -4,7 +4,7 @@ Track what every AI coding session is doing, right on your GitHub Project board.
 
 When you run dozens of AI sessions in parallel (Claude Code, Codex, Cursor, …), it is hard to tell which ones are still working, which ones are waiting for you and which ones are done. `ai-session-flow` makes each session publish its status on the issue it is working on, so the board becomes the single place to follow all of them.
 
-> **Status:** early development. The CLI and the Claude Code plugin work, with sync after merge and checkpoints; the scheduled workflow and the AGENTS.md snippet are coming ([#1](https://github.com/wjsan/ai-session-flow/issues/1)). The specification is in [docs/spec.md](docs/spec.md) and the validation protocol in [docs/validation.md](docs/validation.md).
+> **Status:** early development, usable: the CLI, the Claude Code plugin, sync after merge, the session card, the scheduled workflow and the AGENTS.md snippet for other agents. The specification is in [docs/spec.md](docs/spec.md) and the validation protocol in [docs/validation.md](docs/validation.md).
 
 ## In one picture
 
@@ -24,7 +24,7 @@ Each issue card on the Project shows two fields, written by the session that own
 Requirements: Node.js 20 or newer, and a GitHub token with the `repo` and `project` scopes. The CLI uses `GH_TOKEN`, then `GITHUB_TOKEN`, then the login of the [GitHub CLI](https://cli.github.com/) (`gh auth login --scopes project`).
 
 ```sh
-npm install -g github:wjsan/ai-session-flow
+npm install -g https://github.com/wjsan/ai-session-flow/tarball/main
 ```
 
 1. **Configure.** Copy [examples/ai-session-flow.yml](examples/ai-session-flow.yml) to `.ai-session-flow.yml` in your repository and set the Project owner and number. The CLI looks for the file from the current folder upwards, so one file in a parent folder covers several repositories.
@@ -80,6 +80,19 @@ At session start the plugin also runs **sync** (at most every 5 minutes): work m
 Hooks only change a local file and return in about 0.1 s. A background process sends the changes to GitHub, all fields in one request, a few seconds later. If another session takes an issue, Claude is told at its next tool call.
 
 Run `ai-session-flow help` for every command. A second session trying to bind an issue held by a live session is refused (exit code 3); `--force` takes it over, and the first session stops writing to that issue.
+
+### Keep the board current with no session open (optional)
+
+A pull request merged at night should show the issue as ready to validate in the morning, even if no session started since. Install the scheduled sync in **one** repository:
+
+1. Copy [examples/sync-workflow.yml](examples/sync-workflow.yml) to `.github/workflows/ai-session-flow-sync.yml` in the repository that holds `.ai-session-flow.yml`.
+2. Add the secret `AI_SESSION_FLOW_TOKEN`: a classic personal access token with the `repo` and `project` scopes (or a GitHub App token) that can read every repository of the Project and write the Project. The default Actions token cannot write Projects.
+
+It runs `ai-session-flow sync` every 30 minutes (and on demand from the Actions tab). In the workflow there are no local sessions, so only the time rules apply: a session shown as working with no activity for `stale_minutes` becomes ⚪.
+
+### Other agents (Codex, Cursor, …)
+
+Agents without hooks call the CLI themselves: paste the snippet in [docs/agents-md.md](docs/agents-md.md) into the repository's `AGENTS.md`. It depends on the agent following instructions, so expect gaps; prefer hooks where the agent offers them.
 
 ## Design goals
 

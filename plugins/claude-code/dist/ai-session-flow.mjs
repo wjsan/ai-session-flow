@@ -8191,6 +8191,11 @@ function planIssue(config, s, key, issue, remote, boardOptions, now) {
     return plan;
   }
   if (max === "abandoned") return plan;
+  const onBoard = stageFromName(config, remote[f.stage]);
+  if (!issue.bind && onBoard && onBoard !== "abandoned" && stageOrder(onBoard) > stageOrder(max)) {
+    max = onBoard;
+    plan.stages = { max, active: [max] };
+  }
   if (remote[f.stage] !== config.stages[max]) plan.set[f.stage] = config.stages[max];
   const attention2 = config.attention[s.attention];
   if (remote[f.attention] !== attention2) {
@@ -8287,7 +8292,7 @@ async function flushOnce(id, now = () => /* @__PURE__ */ new Date()) {
         if (s.focus === key) s.focus = void 0;
         continue;
       }
-      if (o.plan.stages && issue.bind) {
+      if (o.plan.stages && (issue.bind || issue.max !== "abandoned")) {
         const local = issue.max === "abandoned" ? "planning" : issue.max;
         if (stageOrder(o.plan.stages.max) >= stageOrder(local)) {
           issue.max = o.plan.stages.max;
@@ -8999,7 +9004,7 @@ async function init(config, dryRun = false) {
 }
 
 // src/version.ts
-var VERSION = "0.3.4";
+var VERSION = "0.4.0";
 
 // src/cli.ts
 var HELP = `ai-session-flow ${VERSION} \u2014 track AI coding sessions on a GitHub Project board
