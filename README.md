@@ -23,5 +23,6 @@ Each issue card on the Project shows two fields, written by the session that own
 
 - **Any AI agent.** A small CLI is the core; agents call it through hooks (automatic) or through instructions in `AGENTS.md` (fallback).
 - **No extra front end.** GitHub Projects is the dashboard.
+- **Any board.** Your columns stay yours: a configurable map says which stage moves the card to which column, forward only. Stages you don't map never touch the board.
 - **No changes to your repos' workflows.** One optional scheduled workflow, installed in a single repo, keeps the board current when no session is open.
 - **Configurable names.** Stage names, field names and thresholds are configuration, so a team can use its own language.
