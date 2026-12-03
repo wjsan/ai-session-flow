@@ -7,7 +7,7 @@ This is the fallback of spec §10: it depends on the agent following instruction
 Requirements on the machine:
 
 ```sh
-npm install -g https://github.com/wjsan/ai-session-flow/tarball/v0.4.0
+npm install -g https://github.com/wjsan/ai-session-flow/tarball/v0.4.1
 ```
 
 and a GitHub login (`gh auth login --scopes project`) or `GH_TOKEN`.

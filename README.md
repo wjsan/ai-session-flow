@@ -24,7 +24,7 @@ Each issue card on the Project shows two fields, written by the session that own
 Requirements: Node.js 20 or newer, and a GitHub token with the `repo` and `project` scopes. The CLI uses `GH_TOKEN`, then `GITHUB_TOKEN`, then the login of the [GitHub CLI](https://cli.github.com/) (`gh auth login --scopes project`).
 
 ```sh
-npm install -g https://github.com/wjsan/ai-session-flow/tarball/v0.4.0
+npm install -g https://github.com/wjsan/ai-session-flow/tarball/v0.4.1
 ```
 
 1. **Configure.** Copy [examples/ai-session-flow.yml](examples/ai-session-flow.yml) to `.ai-session-flow.yml` in your repository and set the Project owner and number. The CLI looks for the file from the current folder upwards, so one file in a parent folder covers several repositories.
