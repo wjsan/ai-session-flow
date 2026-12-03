@@ -1,0 +1,169 @@
+import { graphql } from "./github.js";
+import type { IssueRef } from "./issue-ref.js";
+
+export interface ProjectField {
+  id: string;
+  name: string;
+  dataType: string;
+  options?: { id: string; name: string }[];
+}
+
+export interface ProjectInfo {
+  id: string;
+  title: string;
+  fields: Map<string, ProjectField>;
+}
+
+const FIELDS_FRAGMENT = `
+  id title
+  fields(first: 100) {
+    nodes {
+      ... on ProjectV2FieldCommon { id name dataType }
+      ... on ProjectV2SingleSelectField { options { id name } }
+    }
+  }`;
+
+export async function getProject(owner: string, number: number): Promise<ProjectInfo> {
+  const data = await graphql(
+    `query($owner: String!, $number: Int!) {
+      repositoryOwner(login: $owner) {
+        ... on User { projectV2(number: $number) { ${FIELDS_FRAGMENT} } }
+        ... on Organization { projectV2(number: $number) { ${FIELDS_FRAGMENT} } }
+      }
+    }`,
+    { owner, number },
+  );
+  const project = data.repositoryOwner?.projectV2;
+  if (!project) throw new Error(`Project ${owner}/${number} not found, or the token cannot read it (needs the project scope).`);
+  const fields = new Map<string, ProjectField>();
+  for (const f of project.fields.nodes) if (f?.name) fields.set(f.name, f);
+  return { id: project.id, title: project.title, fields };
+}
+
+export type FieldValues = Record<string, string | undefined>;
+
+export interface ProjectItem {
+  itemId: string;
+  issueId: string;
+  /** Field name → current value (option name for single select, text for text). */
+  values: FieldValues;
+}
+
+/** Project item of the issue, adding the issue to the project if it is not there yet. */
+export async function getOrAddItem(project: ProjectInfo, ref: IssueRef, fieldNames: string[]): Promise<ProjectItem> {
+  const aliases = fieldNames
+    .map(
+      (name, i) => `f${i}: fieldValueByName(name: ${JSON.stringify(name)}) {
+        ... on ProjectV2ItemFieldSingleSelectValue { name }
+        ... on ProjectV2ItemFieldTextValue { text }
+      }`,
+    )
+    .join("\n");
+  const query = `query($owner: String!, $repo: String!, $number: Int!) {
+    repository(owner: $owner, name: $repo) {
+      issue(number: $number) {
+        id
+        projectItems(first: 50, includeArchived: true) { nodes { id project { id } ${aliases} } }
+      }
+    }
+  }`;
+  const read = async () => {
+    const data = await graphql(query, { owner: ref.owner, repo: ref.repo, number: ref.number });
+    const issue = data.repository?.issue;
+    if (!issue) throw new Error(`Issue ${ref.owner}/${ref.repo}#${ref.number} not found.`);
+    return issue;
+  };
+
+  let issue = await read();
+  let node = issue.projectItems.nodes.find((n: any) => n.project.id === project.id);
+  if (!node) {
+    await graphql(
+      `mutation($project: ID!, $content: ID!) { addProjectV2ItemById(input: { projectId: $project, contentId: $content }) { item { id } } }`,
+      { project: project.id, content: issue.id },
+    );
+    issue = await read();
+    node = issue.projectItems.nodes.find((n: any) => n.project.id === project.id);
+    if (!node) throw new Error("Issue was added to the project but the item could not be read back.");
+  }
+  const values: FieldValues = {};
+  fieldNames.forEach((name, i) => {
+    const v = node[`f${i}`];
+    values[name] = v?.name ?? v?.text ?? undefined;
+  });
+  return { itemId: node.id, issueId: issue.id, values };
+}
+
+function requireField(project: ProjectInfo, name: string): ProjectField {
+  const field = project.fields.get(name);
+  if (!field) throw new Error(`Field "${name}" does not exist in project "${project.title}". Run \`ai-session-flow init\`.`);
+  return field;
+}
+
+export async function setSingleSelect(project: ProjectInfo, itemId: string, fieldName: string, optionName: string): Promise<void> {
+  const field = requireField(project, fieldName);
+  const option = field.options?.find((o) => o.name === optionName);
+  if (!option) throw new Error(`Field "${fieldName}" has no option "${optionName}".`);
+  await graphql(
+    `mutation($p: ID!, $i: ID!, $f: ID!, $o: String!) {
+      updateProjectV2ItemFieldValue(input: { projectId: $p, itemId: $i, fieldId: $f, value: { singleSelectOptionId: $o } }) { clientMutationId }
+    }`,
+    { p: project.id, i: itemId, f: field.id, o: option.id },
+  );
+}
+
+export async function setText(project: ProjectInfo, itemId: string, fieldName: string, text: string): Promise<void> {
+  const field = requireField(project, fieldName);
+  await graphql(
+    `mutation($p: ID!, $i: ID!, $f: ID!, $t: String!) {
+      updateProjectV2ItemFieldValue(input: { projectId: $p, itemId: $i, fieldId: $f, value: { text: $t } }) { clientMutationId }
+    }`,
+    { p: project.id, i: itemId, f: field.id, t: text },
+  );
+}
+
+export async function clearField(project: ProjectInfo, itemId: string, fieldName: string): Promise<void> {
+  const field = requireField(project, fieldName);
+  await graphql(
+    `mutation($p: ID!, $i: ID!, $f: ID!) {
+      clearProjectV2ItemFieldValue(input: { projectId: $p, itemId: $i, fieldId: $f }) { clientMutationId }
+    }`,
+    { p: project.id, i: itemId, f: field.id },
+  );
+}
+
+export async function createSingleSelectField(project: ProjectInfo, name: string, options: { name: string; color: string }[]): Promise<void> {
+  await graphql(
+    `mutation($p: ID!, $n: String!, $o: [ProjectV2SingleSelectFieldOptionInput!]) {
+      createProjectV2Field(input: { projectId: $p, dataType: SINGLE_SELECT, name: $n, singleSelectOptions: $o }) { clientMutationId }
+    }`,
+    { p: project.id, n: name, o: options.map((o) => ({ ...o, description: "" })) },
+  );
+}
+
+export async function createTextField(project: ProjectInfo, name: string): Promise<void> {
+  await graphql(
+    `mutation($p: ID!, $n: String!) {
+      createProjectV2Field(input: { projectId: $p, dataType: TEXT, name: $n }) { clientMutationId }
+    }`,
+    { p: project.id, n: name },
+  );
+}
+
+export async function addComment(subjectId: string, body: string): Promise<void> {
+  await graphql(
+    `mutation($s: ID!, $b: String!) { addComment(input: { subjectId: $s, body: $b }) { clientMutationId } }`,
+    { s: subjectId, b: body },
+  );
+}
+
+/**
+ * Board column to move to, or undefined when the card must not move:
+ * forward only, by the option order of the field (spec §5.1).
+ */
+export function forwardColumn(options: { name: string }[], current: string | undefined, target: string): string | undefined {
+  const targetIndex = options.findIndex((o) => o.name === target);
+  if (targetIndex < 0) throw new Error(`Board column "${target}" does not exist.`);
+  if (current === undefined) return target;
+  const currentIndex = options.findIndex((o) => o.name === current);
+  return targetIndex > currentIndex ? target : undefined;
+}

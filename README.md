@@ -4,7 +4,7 @@ Track what every AI coding session is doing, right on your GitHub Project board.
 
 When you run dozens of AI sessions in parallel (Claude Code, Codex, Cursor, …), it is hard to tell which ones are still working, which ones are waiting for you and which ones are done. `ai-session-flow` makes each session publish its status on the issue it is working on, so the board becomes the single place to follow all of them.
 
-> **Status:** design phase. The specification is in [docs/spec.md](docs/spec.md) and the validation protocol in [docs/validation.md](docs/validation.md). No code yet.
+> **Status:** early development. The CLI works with manual commands; agent hooks, sync and checkpoints are coming ([#1](https://github.com/wjsan/ai-session-flow/issues/1)). The specification is in [docs/spec.md](docs/spec.md) and the validation protocol in [docs/validation.md](docs/validation.md).
 
 ## In one picture
 
@@ -18,6 +18,30 @@ Each issue card on the Project shows two fields, written by the session that own
 - The AI assists every stage, including review, validation and done: it writes the validation script, watches logs and hardware while a person tests, checks that the required tests were really done and writes the final report.
 - One session per issue. Parallel work goes into sub-issues.
 - A new session can start at any stage (for example, straight into validation) and links to the previous one, so the history stays on the issue.
+
+## Getting started
+
+Requirements: Node.js 20 or newer, and a GitHub token with the `repo` and `project` scopes. The CLI uses `GH_TOKEN`, then `GITHUB_TOKEN`, then the login of the [GitHub CLI](https://cli.github.com/) (`gh auth login --scopes project`).
+
+```sh
+npm install -g github:wjsan/ai-session-flow
+```
+
+1. **Configure.** Copy [examples/ai-session-flow.yml](examples/ai-session-flow.yml) to `.ai-session-flow.yml` in your repository and set the Project owner and number. The CLI looks for the file from the current folder upwards, so one file in a parent folder covers several repositories.
+2. **Create the fields.** `ai-session-flow init` creates the session fields on the Project and checks the board map. It never changes existing fields; `--dry-run` shows what it would do.
+3. **Use it in a session:**
+
+```sh
+ai-session-flow start --agent claude-code     # prints the session id
+ai-session-flow bind 42                       # issue #42 of the current repo; takes the lock
+ai-session-flow stage implementation          # issue from the branch (42-slug) or the focus
+ai-session-flow stage testing
+ai-session-flow attention waiting
+ai-session-flow stage review
+ai-session-flow status                        # sessions on this machine
+```
+
+Run `ai-session-flow help` for every command. A second session trying to bind an issue held by a live session is refused (exit code 3); `--force` takes it over, and the first session stops writing to that issue.
 
 ## Design goals
 

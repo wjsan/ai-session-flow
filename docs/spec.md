@@ -62,7 +62,7 @@ On the **GitHub Project** (v2) that holds the issues, as custom fields:
 Why Project fields and not labels:
 
 - One set of fields covers every repository in the Project; labels must be created in each repo.
-- Label changes are written to the issue timeline. Attention flips at every turn and would flood it. *(To verify: custom field changes should not appear in the timeline.)*
+- Label changes are written to the issue timeline. Attention flips at every turn and would flood it. Custom field changes do not appear in the timeline (verified: only changes of the built-in Status field do).
 - The board can filter, group and sort by fields.
 
 Labels remain an optional backend for repos without a Project (stage only; attention is not written to labels).
