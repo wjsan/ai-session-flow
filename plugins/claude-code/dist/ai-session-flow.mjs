@@ -8191,6 +8191,11 @@ function planIssue(config, s, key, issue, remote, boardOptions, now) {
     return plan;
   }
   if (max === "abandoned") return plan;
+  const onBoard = stageFromName(config, remote[f.stage]);
+  if (!issue.bind && onBoard && onBoard !== "abandoned" && stageOrder(onBoard) > stageOrder(max)) {
+    max = onBoard;
+    plan.stages = { max, active: [max] };
+  }
   if (remote[f.stage] !== config.stages[max]) plan.set[f.stage] = config.stages[max];
   const attention2 = config.attention[s.attention];
   if (remote[f.attention] !== attention2) {
@@ -8250,7 +8255,7 @@ async function flushOnce(id, now = () => /* @__PURE__ */ new Date()) {
   for (const [key, o] of outcomes) {
     const issue = snapshot.issues[key];
     if (o.plan.lost) continue;
-    const turnOver = snapshot.attention !== "working" || !!issue.release;
+    const turnOver = snapshot.attention !== "working" || !!issue.release || !!issue.card?.immediate;
     const card = turnOver ? issue.card : void 0;
     if (!card && !o.plan.started) continue;
     const max = o.plan.stages?.max ?? issue.max;
@@ -8287,7 +8292,7 @@ async function flushOnce(id, now = () => /* @__PURE__ */ new Date()) {
         if (s.focus === key) s.focus = void 0;
         continue;
       }
-      if (o.plan.stages && issue.bind) {
+      if (o.plan.stages && (issue.bind || issue.max !== "abandoned")) {
         const local = issue.max === "abandoned" ? "planning" : issue.max;
         if (stageOrder(o.plan.stages.max) >= stageOrder(local)) {
           issue.max = o.plan.stages.max;
@@ -8411,14 +8416,16 @@ function requestBind(s, key, opts, now) {
   s.focus ??= key;
   queueCard(s, key, {}, now);
 }
-function applyStage(s, key, stage2, now, end = false) {
+function applyStage(s, key, stage2, now, end = false, names) {
   const issue = s.issues[key];
   if (!issue) throw new Error(`${key} is not bound to this session.`);
   if (!usable(issue)) throw new Error(`${key} was abandoned or taken over by another session; bind it again to resume.`);
+  const from = issue.max;
   const progress = end ? endStage({ max: issue.max, active: issue.active }, stage2) : enterStage({ max: issue.max, active: issue.active }, stage2);
   issue.max = progress.max;
   issue.active = progress.active;
   touch(s, now);
+  if (from !== issue.max && !issue.bind) queueCard(s, key, { events: [`${names?.[from] ?? from} \u2192 ${names?.[issue.max] ?? issue.max}`] }, now);
 }
 function requestRelease(s, key, now) {
   const issue = s.issues[key];
@@ -8482,6 +8489,7 @@ function queueCard(s, key, u, now) {
   if (u.request !== void 0) card.request = u.request;
   if (u.report !== void 0) card.report = u.report;
   if (u.notify) card.notify = true;
+  if (u.immediate) card.immediate = true;
   card.at = now.toISOString();
   issue.card = card;
   touch(s, now);
@@ -8565,7 +8573,7 @@ async function stage(id, issueText, name, end, cwd = process.cwd()) {
   let key = "";
   const s = mutate(id, (x) => {
     key = resolveIssue(x, issueText, cwd);
-    applyStage(x, key, name, /* @__PURE__ */ new Date(), end);
+    applyStage(x, key, name, /* @__PURE__ */ new Date(), end, sessionConfig(x).stages);
   });
   await flushAndCheck(id, key);
   return { key, max: s.issues[key].max, active: s.issues[key].active };
@@ -8590,7 +8598,7 @@ async function checkpoint(id, issueText, summary, cwd = process.cwd()) {
     key = resolveIssue(s, issueText, cwd);
     const git = gitInfo(cwd);
     if (git) s.issues[key].root = git.root;
-    if (!usable(s.issues[key]) || !queueCard(s, key, { report: summary, events: ["checkpoint written by hand"] }, now)) throw new Error(`${key} is not held by this session.`);
+    if (!usable(s.issues[key]) || !queueCard(s, key, { report: summary, events: ["checkpoint"], immediate: true }, now)) throw new Error(`${key} is not held by this session.`);
   });
   await flushAndCheck(id, key);
   return key;
@@ -8999,7 +9007,7 @@ async function init(config, dryRun = false) {
 }
 
 // src/version.ts
-var VERSION = "0.3.4";
+var VERSION = "0.4.0";
 
 // src/cli.ts
 var HELP = `ai-session-flow ${VERSION} \u2014 track AI coding sessions on a GitHub Project board

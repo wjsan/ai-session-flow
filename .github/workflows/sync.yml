@@ -1,0 +1,53 @@
+# Reusable workflow: runs `ai-session-flow sync` for a Project (spec §9).
+# Install it in ONE repository of yours with a caller like examples/sync-workflow.yml.
+name: ai-session-flow sync
+
+on:
+  workflow_call:
+    inputs:
+      config:
+        description: Path of the .ai-session-flow.yml in the calling repository
+        type: string
+        default: .ai-session-flow.yml
+      version:
+        description: Tag or commit of wjsan/ai-session-flow to run; use the same ref as in `uses:`
+        type: string
+        required: true
+    secrets:
+      token:
+        description: Token that can read the repositories and write the Project (classic PAT with repo + project, or a GitHub App token)
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  sync:
+    # one run at a time: overlapping runs could post the same card twice
+    concurrency:
+      group: ai-session-flow-sync-${{ github.repository }}
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out the configuration
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: ${{ inputs.config }}
+          sparse-checkout-cone-mode: false
+      - name: Get ai-session-flow
+        uses: actions/checkout@v4
+        with:
+          repository: wjsan/ai-session-flow
+          ref: ${{ inputs.version }}
+          path: .ai-session-flow-tool
+          sparse-checkout: plugins/claude-code/dist
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Sync the Project
+        env:
+          GH_TOKEN: ${{ secrets.token }}
+          AI_SESSION_FLOW_CONFIG: ${{ inputs.config }}
+          AI_SESSION_FLOW_HOME: ${{ runner.temp }}/ai-session-flow
+        run: node .ai-session-flow-tool/plugins/claude-code/dist/ai-session-flow.mjs sync

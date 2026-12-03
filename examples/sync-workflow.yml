@@ -1,0 +1,22 @@
+# Copy to .github/workflows/ai-session-flow-sync.yml in ONE repository (the one that
+# holds .ai-session-flow.yml), and add the secret AI_SESSION_FLOW_TOKEN: a classic
+# personal access token with the `repo` and `project` scopes (or a GitHub App token)
+# that can read every repository of the Project and write the Project.
+name: ai-session-flow sync
+
+on:
+  schedule:
+    - cron: "*/30 * * * *"   # every 30 minutes; GitHub may run it a few minutes late
+  workflow_dispatch: {}
+
+# The workflow runs with your token: pin it to a release tag (or, safest, to a commit
+# SHA) and set `version` to the same ref, so a later change in ai-session-flow never
+# runs with your token before you choose to update.
+jobs:
+  sync:
+    uses: wjsan/ai-session-flow/.github/workflows/sync.yml@v0.4.0
+    with:
+      version: v0.4.0
+      config: .ai-session-flow.yml
+    secrets:
+      token: ${{ secrets.AI_SESSION_FLOW_TOKEN }}

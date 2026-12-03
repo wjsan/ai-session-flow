@@ -1,14 +1,14 @@
 {
   "name": "ai-session-flow",
-  "version": "0.3.4",
+  "version": "0.4.0",
   "description": "Track the status of every AI coding session on your GitHub Project board",
   "license": "MIT",
   "type": "module",
   "bin": {
-    "ai-session-flow": "dist/src/cli.js"
+    "ai-session-flow": "plugins/claude-code/dist/ai-session-flow.mjs"
   },
   "files": [
-    "dist/src"
+    "plugins/claude-code/dist/ai-session-flow.mjs"
   ],
   "engines": {
     "node": ">=20"
@@ -16,19 +16,16 @@
   "scripts": {
     "build": "tsc -p .",
     "test": "tsc -p . && node --test dist/test/unit.test.js dist/test/m2.test.js dist/test/m3.test.js",
-    "prepare": "tsc -p .",
     "bundle": "node scripts/bundle.mjs"
   },
   "repository": {
     "type": "git",
     "url": "git+https://github.com/wjsan/ai-session-flow.git"
   },
-  "dependencies": {
-    "yaml": "^2.9.1"
-  },
   "devDependencies": {
     "@types/node": "^22.20.7",
     "esbuild": "^0.25.12",
-    "typescript": "^5.9.3"
+    "typescript": "^5.9.3",
+    "yaml": "^2.9.1"
   }
 }
