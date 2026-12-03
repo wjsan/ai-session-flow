@@ -60,3 +60,77 @@ test("leadingCd reads the folder a command starts in", () => {
   assert.equal(leadingCd("cd repo; make"), "repo");
   assert.equal(leadingCd("npm test"), undefined);
 });
+
+test("bind markers are read from a reply", async () => {
+  const { parseBindMarkers } = await import("../src/card.js");
+  assert.deepEqual(parseBindMarkers("ok\n<!-- ai-session-flow:bind acme/svc#12 -->\n"), ["acme/svc#12"]);
+  assert.deepEqual(parseBindMarkers(undefined), []);
+});
+
+test("the card merges updates, keeps its data hidden and caps the history", async () => {
+  const { mergeCard, readCardData, renderCard } = await import("../src/card.js");
+  let d = mergeCard(undefined, { stage: "Implementation", session: "a:m:1", events: ["session started"], at: "2026-12-03T10:00:00Z" });
+  d = mergeCard(d, { stage: "Testing", report: "Ran the tests --> all green", events: ["Implementation → Testing"], at: "2026-12-03T10:05:00Z" });
+  assert.equal(d.session, "a:m:1"); // kept when not given
+  assert.equal(d.history.length, 2);
+  const body = renderCard(d, "2026-12-03T10:05:00Z");
+  assert.match(body, /\*\*Testing\*\*/);
+  assert.match(body, /> Ran the tests --> all green/);
+  assert.deepEqual(readCardData(body), JSON.parse(JSON.stringify(d))); // round trip, even with "-->" in the text
+  for (let i = 0; i < 30; i++) d = mergeCard(d, { events: [`e${i}`], at: "2026-12-03T11:00:00Z" });
+  assert.equal(d.history.length, 15);
+  assert.equal(d.history.at(-1)?.text, "e29");
+});
+
+test("summarize keeps the first paragraphs of a reply", async () => {
+  const { summarize, oneLine } = await import("../src/card.js");
+  assert.equal(summarize(undefined), undefined);
+  assert.equal(summarize("Done.\n<!-- x -->"), "Done.");
+  assert.equal(summarize("a\n```\ncode\n```\nb"), "a\n[code]\nb");
+  const long = "First paragraph. ".repeat(30) + "\n\n" + "Second. ".repeat(100);
+  const s = summarize(long, 700)!;
+  assert.ok(s.length <= 702 && s.endsWith(" …"));
+  assert.equal(oneLine("  a\n  b  "), "a b");
+});
+
+test("shell writes count as edits, branch switches only bind", async () => {
+  const { classifyTool, compilePatterns } = await import("../src/classify.js");
+  const p = compilePatterns();
+  const kinds = (command: string) => classifyTool("Bash", { command }, p).map((e) => e.kind);
+  // seen in a real session: a file written with echo, then node
+  assert.deepEqual(kinds('echo "card editado" >> card.txt && cat card.txt && node -e "console.log(1)"'), ["edit", "run"]);
+  assert.deepEqual(kinds("sed -i 's/a/b/' x.txt"), ["edit"]);
+  assert.deepEqual(kinds("Set-Content -Path a.txt -Value x"), ["edit"]);
+  assert.deepEqual(kinds("echo x | tee out.log"), ["edit"]);
+  assert.deepEqual(kinds("git status > /dev/null 2>&1"), []);
+  assert.deepEqual(kinds("ls 2>&1"), []);
+  assert.deepEqual(kinds("Get-ChildItem > $null"), []);
+  assert.deepEqual(kinds("git checkout 9-card && ls"), ["switch"]);
+  assert.deepEqual(kinds("gh issue develop 9 --checkout"), ["switch"]);
+});
+
+test("issueInPrompt finds the issue the person names", async () => {
+  const { issueInPrompt } = await import("../src/local.js");
+  const config = parseConfig("project: { owner: acme, number: 1 }", "x.yml");
+  const here = { owner: "acme", repo: "svc" };
+  assert.equal(issueInPrompt("vamos trabalhar na #9", here, config), "acme/svc#9");
+  assert.equal(issueInPrompt("veja acme/app#3 e #9", here, config), "acme/app#3");
+  assert.equal(issueInPrompt("https://github.com/acme/app/issues/12 por favor", undefined, config), "acme/app#12");
+  assert.equal(issueInPrompt("other/repo#4", here, config), undefined); // not a tracked repository
+  assert.equal(issueInPrompt("cor #fff e item 9", undefined, config), undefined);
+  assert.equal(issueInPrompt(undefined, here, config), undefined);
+});
+
+test("a session that ended does not hold the issue", async () => {
+  const { planIssue } = await import("../src/flush.js");
+  const { newSession, sessionKey } = await import("../src/state.js");
+  const { requestBind } = await import("../src/local.js");
+  const config = parseConfig("project: { owner: acme, number: 1 }", "x.yml");
+  const s = newSession("claude-code", "s9", "/w", "x.yml");
+  const now = new Date("2026-12-03T12:00:00Z");
+  requestBind(s, "acme/svc#1", { force: false, comment: true }, now);
+  const ended = { Session: "claude-code:m:old", "Session heartbeat": "2026-12-03T11:59:00Z", "Session attention": "⚪ Stopped" };
+  const plan = planIssue(config, s, "acme/svc#1", s.issues["acme/svc#1"], ended, undefined, now);
+  assert.equal(plan.lost, undefined);
+  assert.equal(plan.set["Session"], sessionKey(s));
+});

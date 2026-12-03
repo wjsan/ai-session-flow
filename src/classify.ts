@@ -8,12 +8,14 @@
 export type ToolEffect =
   | { kind: "edit"; path: string }
   | { kind: "run"; command: string; cwd?: string }
-  | { kind: "review"; command: string; cwd?: string };
+  | { kind: "review"; command: string; cwd?: string }
+  | { kind: "switch"; cwd?: string };
 
 export interface ClassifyPatterns {
   run: RegExp[];
   review: RegExp[];
   commit: RegExp[];
+  switch: RegExp[];
 }
 
 export const DEFAULT_RUN_PATTERNS = [
@@ -35,8 +37,18 @@ export const DEFAULT_RUN_PATTERNS = [
 
 export const DEFAULT_REVIEW_PATTERNS = [String.raw`\bgh\s+pr\s+create\b`];
 
-/** Code changed through the shell (files written by commands, then committed). */
-export const DEFAULT_COMMIT_PATTERNS = [String.raw`\bgit\s+(-C\s+\S+\s+)?commit\b`];
+/** Code changed through the shell: a commit, or files written by commands. */
+export const DEFAULT_COMMIT_PATTERNS = [
+  String.raw`\bgit\s+(-C\s+\S+\s+)?commit\b`,
+  // redirection to a file (not 2>&1, not /dev/null or $null)
+  String.raw`(^|[^\d&>])>>?\s*(?!&|/dev/null\b|\$null\b|nul\b)["']?[\w.~/\\-]`,
+  String.raw`\b(sed|perl)\s+(-\w+\s+)*-i`,
+  String.raw`\|\s*tee\b`,
+  String.raw`\b(Set-Content|Add-Content|Out-File)\b`,
+];
+
+/** Commands that switch the repository to another branch: the branch may name an issue. */
+export const DEFAULT_SWITCH_PATTERNS = [String.raw`\bgit\s+(-C\s+\S+\s+)?(checkout|switch)\b`, String.raw`\bgh\s+issue\s+develop\b`];
 
 /** The tracker's own commands never count. Paths that merely contain the name (e.g. a repo called ai-session-flow-x) do. */
 const SELF = /ai-session-flow\.mjs|\bai-session-flow\s+(init|start|bind|focus|stage|attention|abandon|status|flush|hook|hook-flush|help|version)\b/;
@@ -50,6 +62,7 @@ export function compilePatterns(extra: { run?: string[]; review?: string[] } = {
     run: compile([...DEFAULT_RUN_PATTERNS, ...(extra.run ?? [])]),
     review: compile([...DEFAULT_REVIEW_PATTERNS, ...(extra.review ?? [])]),
     commit: compile(DEFAULT_COMMIT_PATTERNS),
+    switch: compile(DEFAULT_SWITCH_PATTERNS),
   };
 }
 
@@ -73,6 +86,7 @@ export function classifyTool(toolName: string, input: Record<string, unknown> | 
   const cwd = leadingCd(command);
   const effects: ToolEffect[] = [];
   // in the order a pipeline would usually run: commit, run, then open the pull request
+  if (patterns.switch.some((r) => r.test(command))) effects.push({ kind: "switch", cwd });
   if (patterns.commit.some((r) => r.test(command))) effects.push({ kind: "edit", path: cwd ?? "" });
   if (patterns.run.some((r) => r.test(command))) effects.push({ kind: "run", command, cwd });
   if (patterns.review.some((r) => r.test(command))) effects.push({ kind: "review", command, cwd });

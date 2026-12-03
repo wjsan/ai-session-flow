@@ -81,7 +81,7 @@ test("planIssue: bind takes a free or stale lock and refuses a live one", () => 
   assert.equal(free.lost, undefined);
   assert.equal(free.set["Session"], sessionKey(s));
   assert.equal(free.set["Session stage"], "Planning");
-  assert.ok(free.comment?.includes("Session started"));
+  assert.ok(free.started?.includes("started at Planning"));
 
   const live = { Session: "codex:m:other", "Session heartbeat": at(-60).toISOString() };
   assert.ok(planIssue(config, s, "acme/svc#1", issue, live, boardOptions, T0).lost?.includes("held by live session"));
@@ -90,10 +90,10 @@ test("planIssue: bind takes a free or stale lock and refuses a live one", () => 
   const took = planIssue(config, s, "acme/svc#1", issue, stale, boardOptions, T0);
   assert.equal(took.lost, undefined);
   assert.equal(took.stages?.max, "review");
-  assert.ok(took.comment?.includes("stale"));
+  assert.ok(took.started?.includes("ended or inactive"));
 
   const forced = planIssue(config, s, "acme/svc#1", { ...issue, bind: { force: true, comment: true } }, live, boardOptions, T0);
-  assert.ok(forced.comment?.includes("forced"));
+  assert.ok(forced.started?.includes("forced"));
 });
 
 test("planIssue: lost lock, debounced attention, forward-only column, heartbeat", () => {

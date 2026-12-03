@@ -9,7 +9,8 @@ import { findAgentPid, listProcesses } from "./agent-process.js";
 import { flushLoop, flushOnce } from "./flush.js";
 import { syncIfDue } from "./sync.js";
 import { gitInfo } from "./git.js";
-import { applyEffect, setAttention, touch, usable } from "./local.js";
+import { applyEffect, issueInPrompt, queueCard, requestBind, setAttention, touch, usable } from "./local.js";
+import { oneLine, parseBindMarkers, summarize } from "./card.js";
 import { loadSession, newSession, updateSession, type SessionState } from "./state.js";
 import { readFileSync } from "node:fs";
 
@@ -22,6 +23,8 @@ export interface HookInput {
   tool_input?: Record<string, unknown>;
   notification_type?: string;
   reason?: string;
+  last_assistant_message?: string;
+  prompt?: string;
 }
 
 export interface HookOutput {
@@ -77,6 +80,13 @@ function applyEvent(s: SessionState, config: Config, input: HookInput, now: Date
       return;
     case "UserPromptSubmit":
       setAttention(s, "working", now);
+      s.lastPrompt = oneLine(input.prompt) ?? s.lastPrompt;
+      // the person names the issue: bind it while the session has none
+      if (!Object.values(s.issues).some(usable)) {
+        const g = gitInfo(input.cwd ?? s.cwd);
+        const key = issueInPrompt(input.prompt, g?.owner && g.repo ? { owner: g.owner, repo: g.repo } : undefined, config);
+        if (key) requestBind(s, key, { force: false, comment: true }, now);
+      }
       return;
     case "PermissionRequest":
       setAttention(s, "waiting", now);
@@ -86,9 +96,17 @@ function applyEvent(s: SessionState, config: Config, input: HookInput, now: Date
         setAttention(s, "waiting", now);
       }
       return;
-    case "Stop":
+    case "Stop": {
       setAttention(s, "waiting", now);
+      // an explicit bind written in the reply (no tool call, nothing to approve)
+      for (const key of parseBindMarkers(input.last_assistant_message)) requestBind(s, key, { force: false, comment: true }, now);
+      // the turn is over: the card of every issue whose stage advanced gets the request and the reply
+      const report = summarize(input.last_assistant_message);
+      for (const [key, issue] of Object.entries(s.issues)) {
+        if (issue.card && !issue.lost) queueCard(s, key, { request: s.lastPrompt, report }, now);
+      }
       return;
+    }
     case "SessionEnd":
       setAttention(s, "stopped", now, true);
       return;
@@ -97,16 +115,7 @@ function applyEvent(s: SessionState, config: Config, input: HookInput, now: Date
       const shellCwd = input.cwd ?? s.cwd;
       for (const effect of classifyTool(input.tool_name ?? "", input.tool_input, compilePatterns(config.classify))) {
         const where = effect.kind === "edit" ? effect.path || shellCwd : (effect.cwd ?? shellCwd);
-        const before = Object.fromEntries(Object.entries(s.issues).map(([k, i]) => [k, i.max]));
-        const key = applyEffect(s, config, effect, gitInfo(where), now);
-        const issue = key ? s.issues[key] : undefined;
-        if (key && issue && before[key] !== undefined && before[key] !== issue.max) {
-          // the person (or another agent) may continue elsewhere: keep the checkpoint current (spec §8)
-          s.notices.push(
-            `the stage of ${key} is now ${config.stages[issue.max]}. Update the checkpoint (it also pushes the branch): ` +
-              `${cliCommand(scriptPath)} checkpoint --session ${s.id} --issue ${key} --body "<where you are; what was tried and ruled out; what is next; open questions>"`,
-          );
-        }
+        applyEffect(s, config, effect, gitInfo(where), now);
       }
       return;
     }
@@ -139,10 +148,10 @@ function sessionStartContext(s: SessionState, config: Config, script: string): s
     bound.length
       ? `Bound issues: ${bound.map(([k, i]) => `${k} (${i.max})`).join(", ")}. Focus: ${s.focus ?? "none"}.`
       : "No issue is bound yet. Every session must be bound to at least one issue.",
-    "Stages and attention are updated automatically from your tool calls. Working on a branch named after an issue (e.g. 42-slug) binds that issue.",
-    `To bind an issue explicitly (ask the person if it is unclear which one): ${cli} bind <owner/repo#N> --session ${s.id}`,
+    "Stages and attention are updated automatically from your tool calls. An issue is bound when you switch to or work on a branch named after it (e.g. 42-slug), or when the person names it in a prompt (#N, owner/repo#N or its URL) while none is bound.",
+    "If it is unclear which issue the work is for, ask the person. Never write tracking markers or tracking notes in your replies.",
     `Stages the hooks cannot see are set explicitly, e.g. when validation is finished: ${cli} stage done --session ${s.id}`,
-    `When the stage changes you will be asked to update the checkpoint comment (${cli} checkpoint --session ${s.id} --body "..."): it lets another session or machine continue, and it pushes the branch.`,
+    "When the stage advances, the plugin updates a single status card on the issue (stage, branch, the last request and your last reply) and pushes the issue branch, so another session or machine can continue. Nothing to do on your side: end your turns with a clear summary of where you are and what is next.",
     `Other commands: focus <issue>, abandon [<issue>], sync, status (always pass --session ${s.id}).`,
   ];
   return lines.join("\n");

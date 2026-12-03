@@ -27,6 +27,10 @@ export interface IssueState {
   release?: boolean;
   /** Another session holds the issue: this session no longer writes to it. */
   lost?: boolean;
+  /** Root of the local repository whose branch is named after the issue (for the checkpoint push). */
+  root?: string;
+  /** Card update waiting to be published (spec §8): events, and the last request/report of the turn. */
+  card?: { events: string[]; request?: string; report?: string; notify?: boolean; at: string };
 }
 
 export interface SessionState {
@@ -50,6 +54,8 @@ export interface SessionState {
   /** Incremented at every local change; the flusher runs until flushedVersion catches up. */
   version: number;
   flushedVersion: number;
+  /** The person's last prompt, one line, for the card. */
+  lastPrompt?: string;
   /** Messages for the agent/person, shown by the next hook (e.g. a lost lock). */
   notices: string[];
 }

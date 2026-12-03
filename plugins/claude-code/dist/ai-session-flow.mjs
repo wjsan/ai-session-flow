@@ -6039,9 +6039,9 @@ var require_lexer = __commonJS({
         }
       }
       *parseQuotedScalar() {
-        const quote = this.charAt(0);
-        let end = this.buffer.indexOf(quote, this.pos + 1);
-        if (quote === "'") {
+        const quote2 = this.charAt(0);
+        let end = this.buffer.indexOf(quote2, this.pos + 1);
+        if (quote2 === "'") {
           while (end !== -1 && this.buffer[end + 1] === "'")
             end = this.buffer.indexOf("'", end + 2);
         } else {
@@ -7510,8 +7510,106 @@ function parseConfig(text, path) {
   };
 }
 
-// src/commands.ts
+// src/flush.ts
+import { closeSync as closeSync2, openSync as openSync2, readFileSync as readFileSync4, unlinkSync as unlinkSync2, writeFileSync as writeFileSync2 } from "node:fs";
+import { join as join4 } from "node:path";
+
+// src/issue-ref.ts
+function formatRef(ref) {
+  return `${ref.owner}/${ref.repo}#${ref.number}`;
+}
+function parseRemoteUrl(url) {
+  const m = /github\.com[:/]([^/]+)\/([^/]+?)(?:\.git)?\/?$/.exec(url.trim());
+  return m ? { owner: m[1], repo: m[2] } : void 0;
+}
+function parseIssueRef(text, here2) {
+  const value = text.trim();
+  let m = /^https:\/\/github\.com\/([^/]+)\/([^/]+)\/issues\/(\d+)/.exec(value);
+  if (m) return { owner: m[1], repo: m[2], number: Number(m[3]) };
+  m = /^([^/#\s]+)\/([^/#\s]+)#(\d+)$/.exec(value);
+  if (m) return { owner: m[1], repo: m[2], number: Number(m[3]) };
+  m = /^([^/#\s]+)#(\d+)$/.exec(value);
+  if (m) {
+    if (!here2) throw new Error(`"${value}": cannot tell the owner outside a GitHub repository; use owner/repo#N.`);
+    return { owner: here2.owner, repo: m[1], number: Number(m[2]) };
+  }
+  m = /^#?(\d+)$/.exec(value);
+  if (m) {
+    if (!here2) throw new Error(`"${value}": not inside a GitHub repository; use owner/repo#N.`);
+    return { owner: here2.owner, repo: here2.repo, number: Number(m[1]) };
+  }
+  throw new Error(`"${value}" is not an issue reference (owner/repo#N, #N or an issue URL).`);
+}
+function issueFromBranch(branch, pattern) {
+  const m = new RegExp(pattern).exec(branch);
+  return m?.[1] ? Number(m[1]) : void 0;
+}
+
+// src/card.ts
 import { execFileSync as execFileSync2 } from "node:child_process";
+
+// src/git.ts
+import { existsSync as existsSync2, readFileSync as readFileSync2, statSync } from "node:fs";
+import { dirname as dirname2, isAbsolute, join as join2, resolve as resolve2 } from "node:path";
+function gitInfo(path) {
+  let dir = resolve2(path);
+  try {
+    if (!statSync(dir).isDirectory()) dir = dirname2(dir);
+  } catch {
+    dir = dirname2(dir);
+  }
+  for (; ; ) {
+    const dotGit = join2(dir, ".git");
+    if (existsSync2(dotGit)) return readGit(dir, dotGit);
+    const parent = dirname2(dir);
+    if (parent === dir) return void 0;
+    dir = parent;
+  }
+}
+function readGit(root, dotGit) {
+  let gitDir = dotGit;
+  let commonDir = dotGit;
+  try {
+    if (statSync(dotGit).isFile()) {
+      const m = /^gitdir:\s*(.+)$/m.exec(readFileSync2(dotGit, "utf8"));
+      if (m) gitDir = isAbsolute(m[1].trim()) ? m[1].trim() : resolve2(root, m[1].trim());
+      const common = join2(gitDir, "commondir");
+      commonDir = existsSync2(common) ? resolve2(gitDir, readFileSync2(common, "utf8").trim()) : gitDir;
+    }
+  } catch {
+    return { root };
+  }
+  const info = { root };
+  try {
+    const head = readFileSync2(join2(gitDir, "HEAD"), "utf8").trim();
+    const m = /^ref:\s*refs\/heads\/(.+)$/.exec(head);
+    if (m) info.branch = m[1];
+  } catch {
+  }
+  try {
+    const config = readFileSync2(join2(commonDir, "config"), "utf8");
+    const url = originUrl(config);
+    const remote = url ? parseRemoteUrl(url) : void 0;
+    if (remote) Object.assign(info, remote);
+  } catch {
+  }
+  return info;
+}
+function originUrl(config) {
+  let inOrigin = false;
+  for (const line of config.split(/\r?\n/)) {
+    const section = /^\s*\[(.+)\]\s*$/.exec(line);
+    if (section) {
+      inOrigin = /^remote\s+"origin"$/.test(section[1].trim());
+      continue;
+    }
+    if (inOrigin) {
+      const m = /^\s*url\s*=\s*(.+?)\s*$/.exec(line);
+      if (m) return m[1];
+    }
+  }
+  return void 0;
+}
 
 // src/github.ts
 import { execFileSync } from "node:child_process";
@@ -7545,6 +7643,135 @@ async function graphql(query, variables = {}) {
     throw new GraphQLError(msg);
   }
   return body.data;
+}
+
+// src/card.ts
+var MARKER = "<!-- ai-session-flow:card -->";
+var DATA = /<!-- ai-session-flow:card-data ([A-Za-z0-9+/=]+) -->/;
+var MAX_HISTORY = 15;
+function mergeCard(previous, u) {
+  const history = [...previous?.history ?? [], ...(u.events ?? []).map((text) => ({ at: u.at, text }))].slice(-MAX_HISTORY);
+  return {
+    stage: u.stage ?? previous?.stage,
+    session: u.session ?? previous?.session,
+    branch: u.branch ?? previous?.branch,
+    request: u.request ?? previous?.request,
+    report: u.report ?? previous?.report,
+    history
+  };
+}
+function when(iso) {
+  return iso.slice(0, 16).replace("T", " ") + " UTC";
+}
+function quote(text) {
+  return text.split(/\r?\n/).map((l) => `> ${l}`).join("\n");
+}
+function renderCard(d, at) {
+  const encoded = Buffer.from(JSON.stringify(d), "utf8").toString("base64");
+  const lines = [MARKER, `\u{1F916} **ai-session-flow** \xB7 **${d.stage ?? "?"}** \xB7 updated ${when(at)}`, ""];
+  const meta = [d.session && `Session \`${d.session}\``, d.branch].filter(Boolean);
+  if (meta.length) lines.push(meta.join(" \xB7 "), "");
+  if (d.request) lines.push("**Last request**", quote(d.request), "");
+  if (d.report) lines.push("**Last report**", quote(d.report), "");
+  if (d.history.length) {
+    lines.push("<details><summary>History</summary>", "");
+    for (const h of d.history) lines.push(`- ${when(h.at)} \u2014 ${h.text}`);
+    lines.push("", "</details>");
+  }
+  lines.push(`<!-- ai-session-flow:card-data ${encoded} -->`);
+  return lines.join("\n");
+}
+function readCardData(body) {
+  const m = DATA.exec(body);
+  if (!m) return void 0;
+  try {
+    return JSON.parse(Buffer.from(m[1], "base64").toString("utf8"));
+  } catch {
+    return void 0;
+  }
+}
+function summarize(text, max = 700) {
+  if (!text) return void 0;
+  const clean = text.replace(/<!--[\s\S]*?-->/g, "").replace(/```[\s\S]*?```/g, "[code]").replace(/\n{3,}/g, "\n\n").trim();
+  if (!clean) return void 0;
+  if (clean.length <= max) return clean;
+  const cut = clean.slice(0, max);
+  const para = cut.lastIndexOf("\n\n");
+  return (para > max / 2 ? cut.slice(0, para) : cut.slice(0, cut.lastIndexOf(" "))) + " \u2026";
+}
+function oneLine(text, max = 200) {
+  if (!text) return void 0;
+  const t = text.replace(/\s+/g, " ").trim();
+  return t.length > max ? t.slice(0, max - 1) + "\u2026" : t || void 0;
+}
+var BIND = /<!--\s*ai-session-flow:bind\s+([^\s/#]+\/[^\s/#]+#\d+)\s*-->/g;
+function parseBindMarkers(text) {
+  if (!text) return [];
+  return [...text.matchAll(BIND)].map((m) => formatRef(parseIssueRef(m[1])));
+}
+function gitRaw(root, args) {
+  try {
+    return execFileSync2("git", args, { cwd: root, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
+  } catch {
+    return void 0;
+  }
+}
+function gitOut(root, args) {
+  return gitRaw(root, args)?.trim();
+}
+function pushBranch(root, branch) {
+  const upstream = gitOut(root, ["rev-parse", "--abbrev-ref", `${branch}@{upstream}`]);
+  if (upstream && gitOut(root, ["rev-list", "--count", `${upstream}..${branch}`]) === "0") return "pushed \u2713";
+  try {
+    execFileSync2("git", upstream ? ["push", "origin", branch] : ["push", "-u", "origin", branch], {
+      cwd: root,
+      stdio: ["ignore", "pipe", "pipe"],
+      windowsHide: true
+    });
+    return "pushed \u2713";
+  } catch (e) {
+    const msg = String(e?.stderr ?? e?.message ?? e).trim().split(/\r?\n/).pop();
+    return `\u26A0\uFE0F push failed: ${msg}`;
+  }
+}
+function branchLine(config, ref, root, machine) {
+  if (!root) return void 0;
+  const git = gitInfo(root);
+  if (!git?.branch || git.owner !== ref.owner || git.repo !== ref.repo || issueFromBranch(git.branch, config.branchPattern) !== ref.number) return void 0;
+  const push = pushBranch(git.root, git.branch);
+  const head = gitOut(git.root, ["rev-parse", "--short", "HEAD"]);
+  const dirty = gitRaw(git.root, ["status", "--porcelain"])?.split(/\r?\n/).filter(Boolean).map((l) => l.slice(3)) ?? [];
+  const parts = [`branch \`${git.branch}\` @ \`${head ?? "?"}\``, push];
+  if (dirty.length) parts.push(`\u26A0\uFE0F uncommitted on ${machine}: ${dirty.slice(0, 8).map((d) => `\`${d}\``).join(", ")}${dirty.length > 8 ? ` +${dirty.length - 8}` : ""}`);
+  return parts.join(" \xB7 ");
+}
+async function publishCard(ref, update, opts = {}) {
+  const data = await graphql(
+    `query($owner: String!, $repo: String!, $number: Int!) {
+      repository(owner: $owner, name: $repo) { issue(number: $number) { id comments(last: 100) { nodes { id body isMinimized } } } }
+    }`,
+    { owner: ref.owner, repo: ref.repo, number: ref.number }
+  );
+  const issue = data.repository?.issue;
+  if (!issue) throw new Error(`Issue ${formatRef(ref)} not found.`);
+  const comments = issue.comments.nodes;
+  let cardIndex = -1;
+  for (let i = comments.length - 1; i >= 0; i--) {
+    if (!comments[i].isMinimized && comments[i].body.includes(MARKER)) {
+      cardIndex = i;
+      break;
+    }
+  }
+  const current = cardIndex >= 0 ? comments[cardIndex] : void 0;
+  const body = renderCard(mergeCard(current ? readCardData(current.body) : void 0, update), update.at);
+  if (current && cardIndex === comments.length - 1 && !opts.notify) {
+    await graphql(`mutation($id: ID!, $b: String!) { updateIssueComment(input: { id: $id, body: $b }) { clientMutationId } }`, { id: current.id, b: body });
+    return;
+  }
+  await graphql(`mutation($s: ID!, $b: String!) { addComment(input: { subjectId: $s, body: $b }) { clientMutationId } }`, { s: issue.id, b: body });
+  if (current) {
+    await graphql(`mutation($id: ID!) { minimizeComment(input: { subjectId: $id, classifier: OUTDATED }) { clientMutationId } }`, { id: current.id });
+  }
 }
 
 // src/project.ts
@@ -7652,12 +7879,6 @@ async function writeFields(project, writes) {
 ${parts.join("\n")}
 }`);
 }
-async function addComment(subjectId, body) {
-  await graphql(
-    `mutation($s: ID!, $b: String!) { addComment(input: { subjectId: $s, body: $b }) { clientMutationId } }`,
-    { s: subjectId, b: body }
-  );
-}
 function forwardColumn(options, current, target) {
   const targetIndex = options.findIndex((o) => o.name === target);
   if (targetIndex < 0) throw new Error(`Board column "${target}" does not exist.`);
@@ -7764,87 +7985,28 @@ async function latestReleases(repo, count = 30) {
   );
   return (data.repository?.releases.nodes ?? []).filter((r) => !r.isDraft && r.publishedAt).map((r) => ({ tagName: r.tagName, publishedAt: r.publishedAt }));
 }
-async function findComment(ref, marker) {
-  const data = await graphql(
-    `query($owner: String!, $repo: String!, $number: Int!) {
-      repository(owner: $owner, name: $repo) { issue(number: $number) { comments(last: 100) { nodes { id url body } } } }
-    }`,
-    { owner: ref.owner, repo: ref.repo, number: ref.number }
-  );
-  const c = (data.repository?.issue?.comments.nodes ?? []).find((n) => n.body.includes(marker));
-  return c ? { id: c.id, url: c.url } : void 0;
-}
-async function updateComment(id, body) {
-  const data = await graphql(
-    `mutation($id: ID!, $b: String!) { updateIssueComment(input: { id: $id, body: $b }) { issueComment { url } } }`,
-    { id, b: body }
-  );
-  return data.updateIssueComment.issueComment.url;
-}
-async function addCommentUrl(subjectId, body) {
-  const data = await graphql(
-    `mutation($s: ID!, $b: String!) { addComment(input: { subjectId: $s, body: $b }) { commentEdge { node { url } } } }`,
-    { s: subjectId, b: body }
-  );
-  return data.addComment.commentEdge.node.url;
-}
-
-// src/flush.ts
-import { closeSync as closeSync2, openSync as openSync2, readFileSync as readFileSync3, unlinkSync as unlinkSync2, writeFileSync as writeFileSync2 } from "node:fs";
-import { join as join3 } from "node:path";
-
-// src/issue-ref.ts
-function formatRef(ref) {
-  return `${ref.owner}/${ref.repo}#${ref.number}`;
-}
-function parseRemoteUrl(url) {
-  const m = /github\.com[:/]([^/]+)\/([^/]+?)(?:\.git)?\/?$/.exec(url.trim());
-  return m ? { owner: m[1], repo: m[2] } : void 0;
-}
-function parseIssueRef(text, here2) {
-  const value = text.trim();
-  let m = /^https:\/\/github\.com\/([^/]+)\/([^/]+)\/issues\/(\d+)/.exec(value);
-  if (m) return { owner: m[1], repo: m[2], number: Number(m[3]) };
-  m = /^([^/#\s]+)\/([^/#\s]+)#(\d+)$/.exec(value);
-  if (m) return { owner: m[1], repo: m[2], number: Number(m[3]) };
-  m = /^([^/#\s]+)#(\d+)$/.exec(value);
-  if (m) {
-    if (!here2) throw new Error(`"${value}": cannot tell the owner outside a GitHub repository; use owner/repo#N.`);
-    return { owner: here2.owner, repo: m[1], number: Number(m[2]) };
-  }
-  m = /^#?(\d+)$/.exec(value);
-  if (m) {
-    if (!here2) throw new Error(`"${value}": not inside a GitHub repository; use owner/repo#N.`);
-    return { owner: here2.owner, repo: here2.repo, number: Number(m[1]) };
-  }
-  throw new Error(`"${value}" is not an issue reference (owner/repo#N, #N or an issue URL).`);
-}
-function issueFromBranch(branch, pattern) {
-  const m = new RegExp(pattern).exec(branch);
-  return m?.[1] ? Number(m[1]) : void 0;
-}
 
 // src/state.ts
 import { randomUUID } from "node:crypto";
 import {
   closeSync,
-  existsSync as existsSync2,
+  existsSync as existsSync3,
   mkdirSync,
   openSync,
-  readFileSync as readFileSync2,
+  readFileSync as readFileSync3,
   readdirSync,
   renameSync,
-  statSync,
+  statSync as statSync2,
   unlinkSync,
   writeFileSync
 } from "node:fs";
 import { homedir as homedir2, hostname } from "node:os";
-import { join as join2 } from "node:path";
+import { join as join3 } from "node:path";
 function stateDir() {
-  return process.env.AI_SESSION_FLOW_HOME ?? join2(homedir2(), ".ai-session-flow");
+  return process.env.AI_SESSION_FLOW_HOME ?? join3(homedir2(), ".ai-session-flow");
 }
 function sessionsDir() {
-  const dir = join2(stateDir(), "sessions");
+  const dir = join3(stateDir(), "sessions");
   mkdirSync(dir, { recursive: true });
   return dir;
 }
@@ -7873,12 +8035,12 @@ function newSession(agent, id, cwd = process.cwd(), configPath) {
   };
 }
 function sessionFile(id) {
-  return join2(sessionsDir(), `${safeName(id)}.json`);
+  return join3(sessionsDir(), `${safeName(id)}.json`);
 }
 function loadSession(id) {
   const file = sessionFile(id);
-  if (!existsSync2(file)) return void 0;
-  return migrate(JSON.parse(readFileSync2(file, "utf8")));
+  if (!existsSync3(file)) return void 0;
+  return migrate(JSON.parse(readFileSync3(file, "utf8")));
 }
 function migrate(s) {
   s.attentionChangedAt ??= s.lastActivity;
@@ -7903,7 +8065,7 @@ function writeSession(session) {
 }
 function saveSession(session) {
   withFileLock(sessionFile(session.id) + ".lock", () => writeSession(session));
-  writeFileSync(join2(stateDir(), "current"), session.id);
+  writeFileSync(join3(stateDir(), "current"), session.id);
 }
 function updateSession(id, fn) {
   return withFileLock(sessionFile(id) + ".lock", () => {
@@ -7913,7 +8075,7 @@ function updateSession(id, fn) {
   });
 }
 function listSessions() {
-  return readdirSync(sessionsDir()).filter((f) => f.endsWith(".json")).map((f) => migrate(JSON.parse(readFileSync2(join2(sessionsDir(), f), "utf8")))).sort((a, b) => b.lastActivity.localeCompare(a.lastActivity));
+  return readdirSync(sessionsDir()).filter((f) => f.endsWith(".json")).map((f) => migrate(JSON.parse(readFileSync3(join3(sessionsDir(), f), "utf8")))).sort((a, b) => b.lastActivity.localeCompare(a.lastActivity));
 }
 function resolveSession(explicit) {
   let id = explicit ?? process.env.AI_SESSION_FLOW_SESSION;
@@ -7927,8 +8089,8 @@ function resolveSession(explicit) {
   return session;
 }
 function readCurrent() {
-  const file = join2(stateDir(), "current");
-  return existsSync2(file) ? readFileSync2(file, "utf8").trim() || void 0 : void 0;
+  const file = join3(stateDir(), "current");
+  return existsSync3(file) ? readFileSync3(file, "utf8").trim() || void 0 : void 0;
 }
 var LOCK_WAIT_MS = 5e3;
 var LOCK_STALE_MS = 15e3;
@@ -7944,7 +8106,7 @@ function withFileLock(lockPath, fn) {
     } catch (e) {
       if (e?.code !== "EEXIST" && e?.code !== "EPERM" && e?.code !== "EBUSY") throw e;
       try {
-        if (Date.now() - statSync(lockPath).mtimeMs > LOCK_STALE_MS) {
+        if (Date.now() - statSync2(lockPath).mtimeMs > LOCK_STALE_MS) {
           unlinkSync(lockPath);
           continue;
         }
@@ -7975,7 +8137,7 @@ function isAlive(pid) {
 
 // src/flush.ts
 function sessionConfig(s) {
-  return s.configPath ? parseConfig(readFileSync3(s.configPath, "utf8"), s.configPath) : loadConfig(s.cwd);
+  return s.configPath ? parseConfig(readFileSync4(s.configPath, "utf8"), s.configPath) : loadConfig(s.cwd);
 }
 function fieldNames(config) {
   const f = config.fields;
@@ -8001,7 +8163,8 @@ function planIssue(config, s, key, issue, remote, boardOptions, now) {
   let max = issue.max;
   let active = issue.active;
   if (issue.bind) {
-    if (holder && holder !== me && !issue.bind.force && !isStale(config, remote[f.heartbeat], now)) {
+    const holderGone = remote[f.attention] === config.attention.stopped || isStale(config, remote[f.heartbeat], now);
+    if (holder && holder !== me && !issue.bind.force && !holderGone) {
       plan.lost = `${key} is held by live session ${holder} (last activity ${remote[f.heartbeat]}); this session did not bind it. Use sub-issues for parallel work, or bind with --force to take it over.`;
       return plan;
     }
@@ -8014,7 +8177,7 @@ function planIssue(config, s, key, issue, remote, boardOptions, now) {
     plan.settled = true;
     if (holder !== me) {
       plan.set[f.session] = me;
-      if (issue.bind.comment) plan.comment = startComment(config, s, max, holder ? { key: holder, how: isStale(config, remote[f.heartbeat], now) ? "stale" : "forced" } : void 0);
+      plan.started = startEvent(config, s, max, holder ? { key: holder, how: holderGone ? "stale" : "forced" } : void 0);
     }
   } else if (holder !== me) {
     plan.lost = holder ? `${key} is now held by session ${holder}. This session stopped writing to it.` : `${key} is no longer held by this session. This session stopped writing to it.`;
@@ -8045,17 +8208,11 @@ function planIssue(config, s, key, issue, remote, boardOptions, now) {
   if ((Object.keys(plan.set).length || beatDue) && remote[f.heartbeat] !== s.lastActivity) plan.set[f.heartbeat] = s.lastActivity;
   return plan;
 }
-function startComment(config, s, stage2, previous) {
-  const lines = [
-    "<!-- ai-session-flow:session-start -->",
-    `\u{1F916} **Session started** at stage **${config.stages[stage2]}**`,
-    "",
-    `- Session: \`${sessionKey(s)}\``,
-    `- Agent: ${s.agent} \xB7 Machine: ${s.machine}`
-  ];
-  if (s.agent === "claude-code") lines.push(`- Resume on that machine: \`claude --resume ${s.id}\``);
-  if (previous) lines.push(`- Took over from \`${previous.key}\` (${previous.how === "stale" ? "no activity, stale" : "forced takeover"}).`);
-  return lines.join("\n");
+function startEvent(config, s, stage2, previous) {
+  let text = `session \`${sessionKey(s)}\` started at ${config.stages[stage2]}`;
+  if (s.agent === "claude-code") text += ` (resume on ${s.machine}: \`claude --resume ${s.id}\`)`;
+  if (previous) text += ` \u2014 took over from \`${previous.key}\` (${previous.how === "stale" ? "ended or inactive" : "forced"})`;
+  return text;
 }
 var projectCache = /* @__PURE__ */ new Map();
 async function flushOnce(id, now = () => /* @__PURE__ */ new Date()) {
@@ -8067,7 +8224,6 @@ async function flushOnce(id, now = () => /* @__PURE__ */ new Date()) {
   const project = await projectCache.get(cacheKey);
   const boardOptions = config.board ? project.fields.get(config.board.field)?.options : void 0;
   const writes = [];
-  const comments = [];
   const outcomes = /* @__PURE__ */ new Map();
   let retryAt;
   for (const [key, issue] of Object.entries(snapshot.issues)) {
@@ -8079,7 +8235,6 @@ async function flushOnce(id, now = () => /* @__PURE__ */ new Date()) {
     for (const [field, value] of Object.entries(plan.set)) {
       writes.push(value === null ? { itemId: item.itemId, field, clear: true } : project.fields.get(field)?.dataType === "SINGLE_SELECT" ? { itemId: item.itemId, field, option: value } : { itemId: item.itemId, field, text: value });
     }
-    if (plan.comment) comments.push({ issueId: item.issueId, body: plan.comment });
     if (plan.retryAt) retryAt = Math.min(retryAt ?? Infinity, plan.retryAt);
   }
   await writeFields(project, writes);
@@ -8088,12 +8243,32 @@ async function flushOnce(id, now = () => /* @__PURE__ */ new Date()) {
     const check = await getOrAddItem(project, parseIssueRef(key), [config.fields.session]);
     if (check.values[config.fields.session] !== sessionKey(snapshot)) {
       o.plan.lost = `${key} was bound by session ${check.values[config.fields.session]} at the same time. This session did not bind it.`;
-      o.plan.comment = void 0;
+      o.plan.started = void 0;
     }
   }
-  for (const c of comments) {
-    const owner = [...outcomes.values()].find((o) => o.issueId === c.issueId);
-    if (owner && !owner.plan.lost) await addComment(c.issueId, c.body);
+  const published = /* @__PURE__ */ new Map();
+  for (const [key, o] of outcomes) {
+    const issue = snapshot.issues[key];
+    if (o.plan.lost) continue;
+    const turnOver = snapshot.attention !== "working" || !!issue.release;
+    const card = turnOver ? issue.card : void 0;
+    if (!card && !o.plan.started) continue;
+    const max = o.plan.stages?.max ?? issue.max;
+    const ref = parseIssueRef(key);
+    await publishCard(
+      ref,
+      {
+        stage: max === "abandoned" ? config.stages.abandoned : config.stages[max],
+        session: issue.release ? void 0 : sessionKey(snapshot),
+        branch: branchLine(config, ref, issue.root, snapshot.machine),
+        request: card?.request,
+        report: card?.report,
+        events: [...o.plan.started ? [o.plan.started] : [], ...card?.events ?? []],
+        at: now().toISOString()
+      },
+      { notify: card?.notify }
+    );
+    if (card) published.set(key, card.at);
   }
   const lost = [];
   updateSession(id, (s) => {
@@ -8123,6 +8298,7 @@ async function flushOnce(id, now = () => /* @__PURE__ */ new Date()) {
         issue.bind = void 0;
         issue.release = void 0;
       }
+      if (issue.card && published.get(key) === issue.card.at) issue.card = void 0;
     }
     if (!retryAt) s.attentionImmediate = false;
     s.flushedVersion = Math.max(s.flushedVersion, snapshot.version);
@@ -8135,7 +8311,7 @@ function sleep(ms) {
   return new Promise((r) => setTimeout(r, ms));
 }
 function pidFile(id) {
-  return join3(sessionsDir(), `${safeName(id)}.flush.pid`);
+  return join4(sessionsDir(), `${safeName(id)}.flush.pid`);
 }
 async function flushLoop(id) {
   for (let round = 0; round < 20; round++) {
@@ -8156,7 +8332,7 @@ function acquire(id) {
     closeSync2(openSync2(file, "wx"));
   } catch {
     try {
-      const pid = Number(readFileSync3(file, "utf8"));
+      const pid = Number(readFileSync4(file, "utf8"));
       if (pid && pid !== process.pid && isAlive(pid)) return false;
     } catch {
       return false;
@@ -8168,7 +8344,7 @@ function acquire(id) {
 function release(id) {
   const file = pidFile(id);
   try {
-    if (readFileSync3(file, "utf8") === String(process.pid)) unlinkSync2(file);
+    if (readFileSync4(file, "utf8") === String(process.pid)) unlinkSync2(file);
   } catch {
   }
 }
@@ -8202,69 +8378,6 @@ async function flushUntilClean(id) {
   }
 }
 
-// src/git.ts
-import { existsSync as existsSync3, readFileSync as readFileSync4, statSync as statSync2 } from "node:fs";
-import { dirname as dirname2, isAbsolute, join as join4, resolve as resolve2 } from "node:path";
-function gitInfo(path) {
-  let dir = resolve2(path);
-  try {
-    if (!statSync2(dir).isDirectory()) dir = dirname2(dir);
-  } catch {
-    dir = dirname2(dir);
-  }
-  for (; ; ) {
-    const dotGit = join4(dir, ".git");
-    if (existsSync3(dotGit)) return readGit(dir, dotGit);
-    const parent = dirname2(dir);
-    if (parent === dir) return void 0;
-    dir = parent;
-  }
-}
-function readGit(root, dotGit) {
-  let gitDir = dotGit;
-  let commonDir = dotGit;
-  try {
-    if (statSync2(dotGit).isFile()) {
-      const m = /^gitdir:\s*(.+)$/m.exec(readFileSync4(dotGit, "utf8"));
-      if (m) gitDir = isAbsolute(m[1].trim()) ? m[1].trim() : resolve2(root, m[1].trim());
-      const common = join4(gitDir, "commondir");
-      commonDir = existsSync3(common) ? resolve2(gitDir, readFileSync4(common, "utf8").trim()) : gitDir;
-    }
-  } catch {
-    return { root };
-  }
-  const info = { root };
-  try {
-    const head = readFileSync4(join4(gitDir, "HEAD"), "utf8").trim();
-    const m = /^ref:\s*refs\/heads\/(.+)$/.exec(head);
-    if (m) info.branch = m[1];
-  } catch {
-  }
-  try {
-    const config = readFileSync4(join4(commonDir, "config"), "utf8");
-    const url = originUrl(config);
-    const remote = url ? parseRemoteUrl(url) : void 0;
-    if (remote) Object.assign(info, remote);
-  } catch {
-  }
-  return info;
-}
-function originUrl(config) {
-  let inOrigin = false;
-  for (const line of config.split(/\r?\n/)) {
-    const section = /^\s*\[(.+)\]\s*$/.exec(line);
-    if (section) {
-      inOrigin = /^remote\s+"origin"$/.test(section[1].trim());
-      continue;
-    }
-    if (inOrigin) {
-      const m = /^\s*url\s*=\s*(.+?)\s*$/.exec(line);
-      if (m) return m[1];
-    }
-  }
-  return void 0;
-}
-
 // src/local.ts
 function touch(s, now) {
   s.lastActivity = now.toISOString();
@@ -8296,7 +8409,7 @@ function requestBind(s, key, opts, now) {
     issueId: current?.issueId
   };
   s.focus ??= key;
-  touch(s, now);
+  queueCard(s, key, {}, now);
 }
 function applyStage(s, key, stage2, now, end = false) {
   const issue = s.issues[key];
@@ -8311,6 +8424,7 @@ function requestRelease(s, key, now) {
   const issue = s.issues[key];
   if (!usable(issue)) throw new Error(`${key} is not held by this session.`);
   issue.release = true;
+  queueCard(s, key, { events: [`session \`${s.agent}:${s.machine}:${s.id}\` abandoned the issue`] }, now);
   issue.max = "abandoned";
   issue.active = [];
   if (s.focus === key) s.focus = void 0;
@@ -8323,7 +8437,10 @@ function issueForGit(s, config, git, now) {
       const key = formatRef({ owner: git.owner, repo: git.repo, number });
       const issue = s.issues[key];
       if (!issue) requestBind(s, key, { force: false, comment: true }, now);
-      if (!issue || usable(issue)) return key;
+      if (!issue || usable(issue)) {
+        s.issues[key].root = git.root;
+        return key;
+      }
     }
   }
   return s.focus && usable(s.issues[s.focus]) ? s.focus : void 0;
@@ -8333,6 +8450,7 @@ function tracksRepo(config, owner, repo) {
   return owner.toLowerCase() === config.project.owner.toLowerCase();
 }
 function stageForEffect(issue, effect) {
+  if (effect.kind === "switch") return void 0;
   if (effect.kind === "edit") return "implementation";
   if (effect.kind === "review") return "review";
   const max = issue.max === "abandoned" ? "planning" : issue.max;
@@ -8348,11 +8466,35 @@ function applyEffect(s, config, effect, git, now) {
   const stage2 = stageForEffect(issue, effect);
   if (!stage2) return key;
   const before = `${issue.max}|${issue.active.join(",")}`;
+  const from = issue.max;
   const progress = enterStage({ max: issue.max, active: issue.active }, stage2);
   issue.max = progress.max;
   issue.active = progress.active;
   if (`${issue.max}|${issue.active.join(",")}` !== before) touch(s, now);
+  if (from !== issue.max && !issue.bind) queueCard(s, key, { events: [`${config.stages[from]} \u2192 ${config.stages[issue.max]}`] }, now);
   return key;
+}
+function queueCard(s, key, u, now) {
+  const issue = s.issues[key];
+  if (!issue || issue.lost) return false;
+  const card = issue.card ?? { events: [], at: now.toISOString() };
+  card.events.push(...u.events ?? []);
+  if (u.request !== void 0) card.request = u.request;
+  if (u.report !== void 0) card.report = u.report;
+  if (u.notify) card.notify = true;
+  card.at = now.toISOString();
+  issue.card = card;
+  touch(s, now);
+  return true;
+}
+function issueInPrompt(prompt, here2, config) {
+  if (!prompt) return void 0;
+  const found = [];
+  for (const m of prompt.matchAll(/github\.com\/([\w.-]+)\/([\w.-]+)\/issues\/(\d+)/g)) found.push({ owner: m[1], repo: m[2], number: Number(m[3]) });
+  for (const m of prompt.matchAll(/(?<![\w/])([\w.-]+)\/([\w.-]+)#(\d+)\b/g)) found.push({ owner: m[1], repo: m[2], number: Number(m[3]) });
+  if (here2) for (const m of prompt.matchAll(/(?<![\w/#])#(\d+)\b/g)) found.push({ ...here2, number: Number(m[1]) });
+  const first = found.find((r) => tracksRepo(config, r.owner, r.repo));
+  return first ? formatRef(first) : void 0;
 }
 
 // src/commands.ts
@@ -8442,60 +8584,16 @@ async function abandon(id, issueText, cwd = process.cwd()) {
   return key;
 }
 async function checkpoint(id, issueText, summary, cwd = process.cwd()) {
-  const s = loadSession(id);
-  if (!s) throw new Error(`Session ${id} not found on this machine.`);
-  const key = resolveIssue(s, issueText, cwd);
-  const issue = s.issues[key];
-  const ref = parseIssueRef(key);
-  const config = sessionConfig(s);
-  const git = gitInfo(cwd);
-  const onIssueBranch = !!git?.branch && git.owner === ref.owner && issueFromBranch(git.branch, config.branchPattern) === ref.number;
-  const push = onIssueBranch ? pushBranch(git.root, git.branch) : "not on a branch of this issue, nothing pushed";
-  const head = onIssueBranch ? gitOut(git.root, ["rev-parse", "--short", "HEAD"]) : void 0;
-  const dirty = onIssueBranch ? gitOut(git.root, ["status", "--porcelain"])?.split(/\r?\n/).filter(Boolean).map((l) => l.slice(3)) : void 0;
-  const marker = `<!-- ai-session-flow:checkpoint session=${sessionKey(s)} -->`;
-  const lines = [
-    marker,
-    `\u{1F9ED} **Checkpoint** \u2014 stage **${config.stages[issue.max]}**${issue.active.length ? ` (active: ${issue.active.map((a) => config.stages[a]).join(", ")})` : ""} \xB7 ${(/* @__PURE__ */ new Date()).toISOString()}`,
-    "",
-    `- Session: \`${sessionKey(s)}\``
-  ];
-  if (onIssueBranch) {
-    lines.push(`- Branch: \`${git.branch}\` at \`${head ?? "?"}\` \u2014 ${push}`);
-    lines.push(dirty?.length ? `- \u26A0\uFE0F Uncommitted on ${s.machine}: ${dirty.slice(0, 20).map((d) => `\`${d}\``).join(", ")}${dirty.length > 20 ? ` and ${dirty.length - 20} more` : ""}` : "- No uncommitted changes.");
-  }
-  lines.push("", summary.trim());
-  const body = lines.join("\n");
-  const existing = await findComment(ref, marker);
-  let url;
-  if (existing) url = await updateComment(existing.id, body);
-  else {
-    const project = await getProject(config.project.owner, config.project.number);
-    const item = await getOrAddItem(project, ref, [config.fields.session]);
-    url = await addCommentUrl(item.issueId, body);
-  }
-  return { key, url, push };
-}
-function gitOut(root, args) {
-  try {
-    return execFileSync2("git", args, { cwd: root, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], windowsHide: true }).trim();
-  } catch {
-    return void 0;
-  }
-}
-function pushBranch(root, branch) {
-  const upstream = gitOut(root, ["rev-parse", "--abbrev-ref", `${branch}@{upstream}`]);
-  if (upstream) {
-    const ahead = gitOut(root, ["rev-list", "--count", `${upstream}..${branch}`]);
-    if (ahead === "0") return "pushed \u2713 (up to date)";
-  }
-  try {
-    execFileSync2("git", upstream ? ["push"] : ["push", "-u", "origin", branch], { cwd: root, stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
-    return "pushed \u2713";
-  } catch (e) {
-    const msg = String(e?.stderr ?? e?.message ?? e).trim().split(/\r?\n/).pop();
-    return `\u26A0\uFE0F push failed: ${msg}`;
-  }
+  let key = "";
+  const now = /* @__PURE__ */ new Date();
+  mutate(id, (s) => {
+    key = resolveIssue(s, issueText, cwd);
+    const git = gitInfo(cwd);
+    if (git) s.issues[key].root = git.root;
+    if (!usable(s.issues[key]) || !queueCard(s, key, { report: summary, events: ["checkpoint written by hand"] }, now)) throw new Error(`${key} is not held by this session.`);
+  });
+  await flushAndCheck(id, key);
+  return key;
 }
 
 // src/sync.ts
@@ -8562,7 +8660,7 @@ async function sync(config, opts = {}) {
   const boardOptions = config.board ? project.fields.get(config.board.field)?.options : void 0;
   const report = { toValidation: [], waiting: [], stopped: [] };
   const writes = [];
-  const comments = [];
+  const cards = [];
   let releases;
   if (config.validation.ready === "release-after-merge" && items.some((i) => i.values[f.stage] === config.stages.review)) {
     releases = await latestReleases(config.validation.release.repo);
@@ -8582,13 +8680,7 @@ async function sync(config, opts = {}) {
           const column = forwardColumn(boardOptions, v[config.board.field], target);
           if (column) writes.push({ itemId: item.itemId, field: config.board.field, option: column });
         }
-        comments.push({
-          issueId: item.issueId,
-          body: `<!-- ai-session-flow:ready-to-validate -->
-\u2705 **Ready to validate** \u2014 ${r.reason}.
-
-Start a validation session on this issue (see the validation script comment).`
-        });
+        cards.push({ ref: item, reason: r.reason });
         report.toValidation.push({ issue: key, reason: r.reason });
         moveLocalSessions(key, "validation");
         continue;
@@ -8618,7 +8710,9 @@ Start a validation session on this issue (see the validation script comment).`
     }
   }
   await writeFields(project, writes);
-  for (const c of comments) await addComment(c.issueId, c.body);
+  for (const c of cards) {
+    await publishCard(c.ref, { stage: config.stages.validation, events: [`\u2705 ready to validate \u2014 ${c.reason}`], at: now.toISOString() }, { notify: true });
+  }
   return report;
 }
 function moveLocalSessions(key, stage2) {
@@ -8664,7 +8758,15 @@ var DEFAULT_RUN_PATTERNS = [
   String.raw`\.(exe|sh|ps1|bat|cmd)\b`
 ];
 var DEFAULT_REVIEW_PATTERNS = [String.raw`\bgh\s+pr\s+create\b`];
-var DEFAULT_COMMIT_PATTERNS = [String.raw`\bgit\s+(-C\s+\S+\s+)?commit\b`];
+var DEFAULT_COMMIT_PATTERNS = [
+  String.raw`\bgit\s+(-C\s+\S+\s+)?commit\b`,
+  // redirection to a file (not 2>&1, not /dev/null or $null)
+  String.raw`(^|[^\d&>])>>?\s*(?!&|/dev/null\b|\$null\b|nul\b)["']?[\w.~/\\-]`,
+  String.raw`\b(sed|perl)\s+(-\w+\s+)*-i`,
+  String.raw`\|\s*tee\b`,
+  String.raw`\b(Set-Content|Add-Content|Out-File)\b`
+];
+var DEFAULT_SWITCH_PATTERNS = [String.raw`\bgit\s+(-C\s+\S+\s+)?(checkout|switch)\b`, String.raw`\bgh\s+issue\s+develop\b`];
 var SELF = /ai-session-flow\.mjs|\bai-session-flow\s+(init|start|bind|focus|stage|attention|abandon|status|flush|hook|hook-flush|help|version)\b/;
 var EDIT_TOOLS = /* @__PURE__ */ new Set(["Edit", "Write", "MultiEdit", "NotebookEdit"]);
 var SHELL_TOOLS = /* @__PURE__ */ new Set(["Bash", "PowerShell"]);
@@ -8673,7 +8775,8 @@ function compilePatterns(extra = {}) {
   return {
     run: compile([...DEFAULT_RUN_PATTERNS, ...extra.run ?? []]),
     review: compile([...DEFAULT_REVIEW_PATTERNS, ...extra.review ?? []]),
-    commit: compile(DEFAULT_COMMIT_PATTERNS)
+    commit: compile(DEFAULT_COMMIT_PATTERNS),
+    switch: compile(DEFAULT_SWITCH_PATTERNS)
   };
 }
 function leadingCd(command) {
@@ -8693,6 +8796,7 @@ function classifyTool(toolName, input, patterns) {
   if (typeof command !== "string" || SELF.test(command)) return [];
   const cwd = leadingCd(command);
   const effects = [];
+  if (patterns.switch.some((r) => r.test(command))) effects.push({ kind: "switch", cwd });
   if (patterns.commit.some((r) => r.test(command))) effects.push({ kind: "edit", path: cwd ?? "" });
   if (patterns.run.some((r) => r.test(command))) effects.push({ kind: "run", command, cwd });
   if (patterns.review.some((r) => r.test(command))) effects.push({ kind: "review", command, cwd });
@@ -8741,6 +8845,12 @@ function applyEvent(s, config, input, now) {
       return;
     case "UserPromptSubmit":
       setAttention(s, "working", now);
+      s.lastPrompt = oneLine(input.prompt) ?? s.lastPrompt;
+      if (!Object.values(s.issues).some(usable)) {
+        const g = gitInfo(input.cwd ?? s.cwd);
+        const key = issueInPrompt(input.prompt, g?.owner && g.repo ? { owner: g.owner, repo: g.repo } : void 0, config);
+        if (key) requestBind(s, key, { force: false, comment: true }, now);
+      }
       return;
     case "PermissionRequest":
       setAttention(s, "waiting", now);
@@ -8750,9 +8860,15 @@ function applyEvent(s, config, input, now) {
         setAttention(s, "waiting", now);
       }
       return;
-    case "Stop":
+    case "Stop": {
       setAttention(s, "waiting", now);
+      for (const key of parseBindMarkers(input.last_assistant_message)) requestBind(s, key, { force: false, comment: true }, now);
+      const report = summarize(input.last_assistant_message);
+      for (const [key, issue] of Object.entries(s.issues)) {
+        if (issue.card && !issue.lost) queueCard(s, key, { request: s.lastPrompt, report }, now);
+      }
       return;
+    }
     case "SessionEnd":
       setAttention(s, "stopped", now, true);
       return;
@@ -8761,14 +8877,7 @@ function applyEvent(s, config, input, now) {
       const shellCwd = input.cwd ?? s.cwd;
       for (const effect of classifyTool(input.tool_name ?? "", input.tool_input, compilePatterns(config.classify))) {
         const where = effect.kind === "edit" ? effect.path || shellCwd : effect.cwd ?? shellCwd;
-        const before = Object.fromEntries(Object.entries(s.issues).map(([k, i]) => [k, i.max]));
-        const key = applyEffect(s, config, effect, gitInfo(where), now);
-        const issue = key ? s.issues[key] : void 0;
-        if (key && issue && before[key] !== void 0 && before[key] !== issue.max) {
-          s.notices.push(
-            `the stage of ${key} is now ${config.stages[issue.max]}. Update the checkpoint (it also pushes the branch): ${cliCommand(scriptPath)} checkpoint --session ${s.id} --issue ${key} --body "<where you are; what was tried and ruled out; what is next; open questions>"`
-          );
-        }
+        applyEffect(s, config, effect, gitInfo(where), now);
       }
       return;
     }
@@ -8795,10 +8904,10 @@ function sessionStartContext(s, config, script) {
   const lines = [
     `ai-session-flow tracks this session on the GitHub Project ${config.project.owner}/${config.project.number} (session id ${s.id}).`,
     bound.length ? `Bound issues: ${bound.map(([k, i]) => `${k} (${i.max})`).join(", ")}. Focus: ${s.focus ?? "none"}.` : "No issue is bound yet. Every session must be bound to at least one issue.",
-    "Stages and attention are updated automatically from your tool calls. Working on a branch named after an issue (e.g. 42-slug) binds that issue.",
-    `To bind an issue explicitly (ask the person if it is unclear which one): ${cli} bind <owner/repo#N> --session ${s.id}`,
+    "Stages and attention are updated automatically from your tool calls. An issue is bound when you switch to or work on a branch named after it (e.g. 42-slug), or when the person names it in a prompt (#N, owner/repo#N or its URL) while none is bound.",
+    "If it is unclear which issue the work is for, ask the person. Never write tracking markers or tracking notes in your replies.",
     `Stages the hooks cannot see are set explicitly, e.g. when validation is finished: ${cli} stage done --session ${s.id}`,
-    `When the stage changes you will be asked to update the checkpoint comment (${cli} checkpoint --session ${s.id} --body "..."): it lets another session or machine continue, and it pushes the branch.`,
+    "When the stage advances, the plugin updates a single status card on the issue (stage, branch, the last request and your last reply) and pushes the issue branch, so another session or machine can continue. Nothing to do on your side: end your turns with a clear summary of where you are and what is next.",
     `Other commands: focus <issue>, abandon [<issue>], sync, status (always pass --session ${s.id}).`
   ];
   return lines.join("\n");
@@ -8890,7 +8999,7 @@ async function init(config, dryRun = false) {
 }
 
 // src/version.ts
-var VERSION = "0.3.0";
+var VERSION = "0.3.4";
 
 // src/cli.ts
 var HELP = `ai-session-flow ${VERSION} \u2014 track AI coding sessions on a GitHub Project board
@@ -8910,6 +9019,7 @@ Usage: ai-session-flow <command> [options]
   abandon [<issue>]                abandon the issue (default: branch or focus) and release the lock
   checkpoint [--issue <issue>] (--body <text> | --body-file <file>)
                                    rewrite this session's checkpoint comment and push the issue branch
+                                   (agents with the plugin write a checkpoint block in their reply instead)
   sync [--json]                    move merged work to validation, stop dead sessions (whole Project)
   status [--json]                  list the sessions on this machine
   flush [--loop]                   send the session's pending changes to GitHub
@@ -9034,9 +9144,7 @@ async function main(argv) {
     case "checkpoint": {
       const body = str(args.flags["body-file"]) ? readFileSync7(str(args.flags["body-file"]), "utf8") : str(args.flags.body);
       if (!body?.trim()) throw new Error("checkpoint needs --body or --body-file: where you are, what was tried, what is next, open questions.");
-      const r = await checkpoint(sessionId(args), str(args.flags.issue), body);
-      console.log(`checkpoint of ${r.key}: ${r.url}
-branch: ${r.push}`);
+      console.log(`checkpoint of ${await checkpoint(sessionId(args), str(args.flags.issue), body)} published`);
       return 0;
     }
     case "sync": {
