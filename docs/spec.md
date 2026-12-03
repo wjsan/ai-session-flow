@@ -1,0 +1,132 @@
+# ai-session-flow — specification (draft)
+
+## 1. Problem
+
+A developer runs many AI sessions at the same time. Each one may be planning, poking at the running application, changing code, testing, or helping a person validate a release. There is no single place that answers:
+
+- Which sessions are done?
+- Which ones are waiting for me?
+- Which ones died or were dropped halfway?
+- How far did the work on this issue get, and which session did it?
+
+## 2. Concepts
+
+| Term | Meaning |
+|---|---|
+| **Session** | One conversation with an AI agent (a Claude Code session, a Codex thread, …). Identified by `agent:machine:session-id`. |
+| **Issue** | A GitHub issue on the Project board. The unit of work a session is bound to. |
+| **Binding** | The link between a session and an issue. A session can be bound to several issues; an issue has at most one active session. |
+| **Stage** | How far a session got on an issue (axis 1). |
+| **Attention** | Whether the session needs the person right now (axis 2). |
+
+## 3. Axis 1 — stage
+
+| # | Stage | Enters when the session… |
+|---|---|---|
+| 1 | **planning** | starts. Only reads code, issues, logs and writes plans. |
+| 2 | **experimentation** | runs something against the current application or hardware: starts the app or service, sends requests, flashes firmware, reads a device. Optional: many sessions skip it. It answers "was a real test of the current state needed?". |
+| 3 | **implementation** | changes code. |
+| 4 | **testing** | runs code it changed (build, unit tests, running the changed app). Can start before implementation ends; both can be active. |
+| 5 | **review** | opened a pull request. The AI helps the review: summarizes, answers comments, applies fixes. |
+| 6 | **validation** | the pull request was merged into the validation branch (configurable, e.g. `develop`). The AI writes the validation script, watches logs and hardware while a person tests the installed build, checks that the required tests were done and writes the report. |
+| 7 | **done** | validation finished and the report is on the issue. |
+| — | **abandoned** | the session was dropped, or another session took over the issue (see §6). |
+
+Rules:
+
+- The card shows the **most advanced stage reached**. The issue comment history and `ai-session-flow status` show which stages are still **active** (e.g. implementation + testing).
+- Stages can be skipped (planning → implementation) and revisited (testing again after a review fix). The shown stage never goes back, except to **abandoned**.
+- Stages are tracked **per issue**. A session bound to two issues can be in implementation on one and planning on the other.
+
+## 4. Axis 2 — attention
+
+| Value | Meaning | Signal |
+|---|---|---|
+| 🟢 **working** | The agent is running. | A prompt was sent or a tool ran. |
+| 🟡 **waiting** | The agent stopped and needs the person: a question, a permission prompt, or end of turn. | Agent "stop" / "notification" events. |
+| ⚪ **stopped** | No live session. Either it ended, or its heartbeat is stale (§7), or the issue moved to a stage that needs a new session (e.g. merged → validation). | Session end, stale heartbeat, reconciliation. |
+
+Attention flips at every turn, so writes are debounced (default: at most one write per issue every 30 s, latest value wins).
+
+## 5. Where the status lives
+
+On the **GitHub Project** (v2) that holds the issues, as custom fields:
+
+| Field (default name) | Type | Content |
+|---|---|---|
+| `Session stage` | single select | stage values from §3 |
+| `Session attention` | single select | values from §4 |
+| `Session` | text | `agent:machine:session-id` of the active session (the lock) |
+| `Session heartbeat` | text | ISO 8601 timestamp of the last activity |
+
+Why Project fields and not labels:
+
+- One set of fields covers every repository in the Project; labels must be created in each repo.
+- Label changes are written to the issue timeline. Attention flips at every turn and would flood it. *(To verify: custom field changes should not appear in the timeline.)*
+- The board can filter, group and sort by fields.
+
+Labels remain an optional backend for repos without a Project (stage only; attention is not written to labels).
+
+**Issue comments** carry the history, written only at meaningful moments, never per tool call:
+
+- session started (agent, machine, how to resume it), and the previous session if this is a handoff;
+- stage entered: review (PR link), validation (validation script), done (validation report);
+- session abandoned or taken over.
+
+## 6. Binding and locking
+
+- **Every session is bound to at least one issue.** A session that starts without one asks which issue to use, or creates one.
+- **One active session per issue.** Binding writes the `Session` field. If another live session already holds the issue, the binding is refused with a message naming that session.
+- **Parallel work → sub-issues.** If two sessions need to work on the same subject, split it into sub-issues.
+- **Handoff.** A new session can bind to an issue at any stage (for example, a validation session after the merge). It takes the lock, marks the previous session as abandoned on that issue if it was still holding it, and comments with a link to it.
+- **Which issue does an action belong to?**
+  - code changes: the issue of the current branch (branch name `<issue-number>-slug`, pattern configurable);
+  - anything else (requests, firmware flashing, app runs): the session's **active issue**, declared at binding and switchable with `ai-session-flow focus <issue>`.
+
+## 7. Staleness
+
+A session can die without notice (terminal closed, crash). Every write updates `Session heartbeat`. A session shown as working or waiting whose heartbeat is older than the threshold (default 30 min) is **stale**:
+
+- it is shown as ⚪ stopped by reconciliation;
+- its lock can be taken by another session without confirmation.
+
+## 8. Reconciliation
+
+Some changes happen with no session open, mainly the merge of the pull request.
+
+- **Required — CLI sync.** `ai-session-flow sync` checks every bound issue on the Project: pull request merged into the validation branch → stage validation, attention ⚪; stale heartbeats → ⚪. It runs automatically when any session starts.
+- **Optional — scheduled workflow.** A reusable GitHub Actions workflow runs the same sync on a schedule (e.g. every 30 min), so the board is current even when no session is open. It is installed in **one** repository, not in every repo, and needs a token that can write the Project (fine-grained PAT or GitHub App), since the default Actions token cannot write organization Projects.
+
+## 9. Architecture
+
+```
+agent (Claude Code, Codex, Cursor, …)
+   │  hooks (automatic)  or  AGENTS.md instructions (fallback)
+   ▼
+ai-session-flow CLI  ──►  local session state (per machine)
+   │
+   ▼  gh / GitHub GraphQL
+GitHub Project fields + issue comments
+```
+
+- **Core:** a cross-platform CLI (Windows, macOS, Linux). Commands (draft): `start`, `bind <issue>`, `focus <issue>`, `stage <name>`, `attention <value>`, `handoff`, `abandon`, `sync`, `status`.
+- **Adapters:**
+  - **Claude Code plugin:** hooks map events to the CLI — prompt/tool events → working; stop/notification → waiting; session end → stopped; tool calls classified into stages (file edits → implementation; build/test commands → testing; app runs, requests, flashing → experimentation; `gh pr create` → review).
+  - **Other agents with hooks:** same mapping.
+  - **Agents without hooks:** an `AGENTS.md` snippet telling the agent to call the CLI at each transition. Less reliable, still useful.
+- **Command classification** (which shell command means experimentation or testing) is configurable per project.
+
+## 10. Configuration (draft)
+
+- Project (owner + number), field names and option names (so stages can be shown in any language).
+- Validation branch and branch-to-issue pattern.
+- Stale threshold, attention debounce, scheduled sync interval.
+- Command classification patterns.
+
+## 11. Open questions
+
+- Format and content of the validation script and the validation report comments.
+- How validation is checked as "really done" (what evidence the AI collects while the person tests).
+- How the stage fields relate to an existing Status column workflow on the board (adopting projects decide).
+- Language of the CLI implementation.
+- License.
