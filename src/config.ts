@@ -23,8 +23,14 @@ export interface Config {
     release?: { repo: string; tag: string };
   };
   branchPattern: string;
+  /** Repositories whose branches bind issues automatically (default: any repo of the Project owner). */
+  repos?: string[];
   staleMinutes: number;
+  /** Minimum interval between heartbeat writes when nothing else changes. */
+  heartbeatMinutes: number;
   attentionDebounceSeconds: number;
+  /** Extra regular expressions for command classification (spec §10). */
+  classify: { run: string[]; review: string[] };
 }
 
 const DEFAULT_STAGE_NAMES: Record<Stage, string> = {
@@ -125,7 +131,13 @@ export function parseConfig(text: string, path: string): Config {
       release: raw.validation?.release,
     },
     branchPattern: raw.branch_pattern ?? "^(\\d+)-",
+    repos: Array.isArray(raw.repos) ? raw.repos.map(String) : undefined,
     staleMinutes: Number(raw.stale_minutes ?? 30),
+    heartbeatMinutes: Number(raw.heartbeat_minutes ?? 5),
     attentionDebounceSeconds: Number(raw.attention_debounce_seconds ?? 30),
+    classify: {
+      run: Array.isArray(raw.classify?.run) ? raw.classify.run.map(String) : [],
+      review: Array.isArray(raw.classify?.review) ? raw.classify.review.map(String) : [],
+    },
   };
 }

@@ -4,7 +4,7 @@ Track what every AI coding session is doing, right on your GitHub Project board.
 
 When you run dozens of AI sessions in parallel (Claude Code, Codex, Cursor, …), it is hard to tell which ones are still working, which ones are waiting for you and which ones are done. `ai-session-flow` makes each session publish its status on the issue it is working on, so the board becomes the single place to follow all of them.
 
-> **Status:** early development. The CLI works with manual commands; agent hooks, sync and checkpoints are coming ([#1](https://github.com/wjsan/ai-session-flow/issues/1)). The specification is in [docs/spec.md](docs/spec.md) and the validation protocol in [docs/validation.md](docs/validation.md).
+> **Status:** early development. The CLI and the Claude Code plugin work; sync after merge, checkpoints and the scheduled workflow are coming ([#1](https://github.com/wjsan/ai-session-flow/issues/1)). The specification is in [docs/spec.md](docs/spec.md) and the validation protocol in [docs/validation.md](docs/validation.md).
 
 ## In one picture
 
@@ -40,6 +40,30 @@ ai-session-flow attention waiting
 ai-session-flow stage review
 ai-session-flow status                        # sessions on this machine
 ```
+
+### Claude Code: automatic tracking
+
+With the plugin, you don't call the CLI by hand: hooks follow the session.
+
+```
+/plugin marketplace add wjsan/ai-session-flow
+/plugin install ai-session-flow@ai-session-flow
+```
+
+The plugin brings its own copy of the CLI (Node.js 20+ is still required). It acts only in folders where a `.ai-session-flow.yml` is found, so it is safe to install for every project.
+
+| Event | Effect |
+|---|---|
+| Session start | Tells Claude how the session is tracked and how to bind an issue. |
+| Prompt sent, tool finished | Attention 🟢 working. |
+| Permission requested, end of turn, idle | Attention 🟡 waiting (after the debounce). |
+| Session end | Attention ⚪ stopped. |
+| File edited in a git repository | Stage implementation. |
+| Build, test or run command | Stage experimentation before any code change, testing after. |
+| `gh pr create` | Stage review. |
+| Work on a branch named `<issue>-slug` | Binds that issue (repositories of the Project owner, or `repos` in the config). |
+
+Hooks only change a local file and return in about 0.1 s. A background process sends the changes to GitHub, all fields in one request, a few seconds later. If another session takes an issue, Claude is told at its next tool call.
 
 Run `ai-session-flow help` for every command. A second session trying to bind an issue held by a live session is refused (exit code 3); `--force` takes it over, and the first session stops writing to that issue.
 

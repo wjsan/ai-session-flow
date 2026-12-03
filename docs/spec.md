@@ -159,7 +159,7 @@ GitHub Project fields + issue comments
 
 - **Core:** a cross-platform CLI (Windows, macOS, Linux). Commands (draft): `start`, `bind <issue>`, `focus <issue>`, `stage <name>`, `attention <value>`, `handoff`, `abandon`, `sync`, `status`.
 - **Adapters:**
-  - **Claude Code plugin:** hooks map events to the CLI — prompt/tool events → working; stop/notification → waiting; session end → stopped; tool calls classified into stages (file edits → implementation; build/test commands → testing; app runs, requests, flashing → experimentation; `gh pr create` → review).
+  - **Claude Code plugin:** hooks map events to the CLI — prompt/tool events → working; permission request, stop and idle notification → waiting; session end → stopped; tool calls classified into stages (file edits → implementation; build/test commands → testing; app runs, requests, flashing → experimentation; `gh pr create` → review).
   - **Other agents with hooks:** same mapping.
   - **Agents without hooks:** an `AGENTS.md` snippet telling the agent to call the CLI at each transition. Less reliable, still useful.
 - **Command classification** (which shell command means experimentation or testing) is configurable per project.

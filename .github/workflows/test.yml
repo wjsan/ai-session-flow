@@ -19,3 +19,16 @@ jobs:
           node-version: ${{ matrix.node }}
       - run: npm ci
       - run: npm test
+
+  bundle:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm ci
+      - name: Plugin bundle is up to date
+        run: |
+          npm run bundle
+          git diff --exit-code -- plugins/ || (echo "Run npm run bundle and commit the result." && exit 1)

@@ -42,5 +42,14 @@ validation:
   ready: merged        # or release-after-merge, with:
   # release: { repo: my-org/releases, tag: "-alpha" }
 
-branch_pattern: "^(\d+)-"   # issue number from the branch name
-stale_minutes: 30
+branch_pattern: '^(\d+)-'   # issue number from the branch name (single quotes: no escaping)
+# repos: [my-org/app, my-org/service]   # repos whose branches bind issues automatically
+                                         # (default: every repo of the Project owner)
+stale_minutes: 30              # no activity for this long: the session is considered dead
+heartbeat_minutes: 5           # minimum interval between heartbeat writes
+attention_debounce_seconds: 30 # attention must stay the same this long before it is written
+
+# Extra regular expressions for shell commands (added to the built-in ones).
+# classify:
+#   run: ['\bmy-device-tool\b']      # runs something: experimentation / testing
+#   review: ['\bmy-pr-tool\s+open\b']

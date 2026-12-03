@@ -1,0 +1,14 @@
+{
+  "name": "ai-session-flow",
+  "description": "Claude Code plugin for ai-session-flow: the stage and attention of every AI session on your GitHub Project board",
+  "owner": {
+    "name": "wjsan"
+  },
+  "plugins": [
+    {
+      "name": "ai-session-flow",
+      "source": "./plugins/claude-code",
+      "description": "Track the stage and attention of every Claude Code session on your GitHub Project board"
+    }
+  ]
+}

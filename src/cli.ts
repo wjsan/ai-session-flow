@@ -1,12 +1,14 @@
 #!/usr/bin/env node
-import { readFileSync } from "node:fs";
 import { loadConfig } from "./config.js";
+import { abandon, attention, bind, focus, LockError, stage, start } from "./commands.js";
+import { flushLoop, flushOnce } from "./flush.js";
+import { handleHook, type HookInput } from "./hooks.js";
 import { init } from "./init.js";
-import { abandon, attention, bind, Context, focus, LockError, resolveIssue, stage } from "./ops.js";
 import { isAttention, STAGES, type ProgressStage } from "./stages.js";
-import { listSessions, newSession, resolveSession, saveSession } from "./state.js";
+import { listSessions, resolveSession } from "./state.js";
+import { VERSION } from "./version.js";
 
-const HELP = `ai-session-flow — track AI coding sessions on a GitHub Project board
+const HELP = `ai-session-flow ${VERSION} — track AI coding sessions on a GitHub Project board
 
 Usage: ai-session-flow <command> [options]
 
@@ -20,8 +22,10 @@ Usage: ai-session-flow <command> [options]
                                    enter (or end, with --end) a stage: ${STAGES.join(", ")}
   attention <working|waiting|stopped>
                                    set the attention on every issue the session holds
-  abandon [<issue>]                abandon the issue (default: the focus) and release the lock
+  abandon [<issue>]                abandon the issue (default: branch or focus) and release the lock
   status [--json]                  list the sessions on this machine
+  flush [--loop]                   send the session's pending changes to GitHub
+  hook                             handle an agent hook event (JSON on stdin); used by the plugins
 
 Common options:
   --session <id>                   session to act on (default: $AI_SESSION_FLOW_SESSION, then the last one used)
@@ -34,7 +38,7 @@ interface Args {
   flags: Record<string, string | true>;
 }
 
-const BOOLEAN_FLAGS = new Set(["force", "no-comment", "end", "json", "dry-run", "help", "version"]);
+const BOOLEAN_FLAGS = new Set(["force", "no-comment", "end", "json", "dry-run", "help", "version", "loop"]);
 
 function parseArgs(argv: string[]): Args {
   const positional: string[] = [];
@@ -59,21 +63,39 @@ function str(flag: string | true | undefined): string | undefined {
   return typeof flag === "string" ? flag : undefined;
 }
 
-function context(args: Args): Context {
-  return new Context(loadConfig(), resolveSession(str(args.flags.session)));
+function sessionId(args: Args): string {
+  return resolveSession(str(args.flags.session)).id;
+}
+
+async function readStdin(): Promise<string> {
+  const chunks: Buffer[] = [];
+  for await (const chunk of process.stdin) chunks.push(chunk as Buffer);
+  return Buffer.concat(chunks).toString("utf8");
+}
+
+async function runHook(): Promise<number> {
+  // A hook must never block or break the agent: always exit 0.
+  try {
+    const input = JSON.parse(await readStdin()) as HookInput;
+    const out = handleHook(input, process.argv[1]);
+    if (out.stdout) process.stdout.write(out.stdout);
+  } catch (e) {
+    if (process.env.AI_SESSION_FLOW_DEBUG) console.error(e);
+  }
+  return 0;
 }
 
 async function main(argv: string[]): Promise<number> {
   const args = parseArgs(argv);
   const [command, ...rest] = args.positional;
 
+  if (command === "hook") return runHook();
   if (!command || command === "help" || args.flags.help) {
     console.log(HELP);
     return 0;
   }
   if (command === "version" || args.flags.version) {
-    const pkg = JSON.parse(readFileSync(new URL("../../package.json", import.meta.url), "utf8"));
-    console.log(pkg.version);
+    console.log(VERSION);
     return 0;
   }
 
@@ -84,45 +106,45 @@ async function main(argv: string[]): Promise<number> {
       return report.some((l) => l.startsWith("ERROR")) ? 1 : 0;
     }
     case "start": {
-      const session = newSession(str(args.flags.agent) ?? "manual", str(args.flags["session-id"]));
-      saveSession(session);
-      console.log(session.id);
+      console.log(start(str(args.flags.agent) ?? "manual", str(args.flags["session-id"])).id);
       return 0;
     }
     case "bind": {
       if (!rest[0]) throw new Error("bind needs an issue.");
-      const ctx = context(args);
-      const key = await bind(ctx, rest[0], { force: args.flags.force === true, comment: args.flags["no-comment"] !== true });
-      console.log(`bound ${key} at stage ${ctx.session.issues[key].max}`);
+      const key = await bind(sessionId(args), rest[0], { force: args.flags.force === true, comment: args.flags["no-comment"] !== true });
+      console.log(`bound ${key}`);
       return 0;
     }
     case "focus": {
       if (!rest[0]) throw new Error("focus needs an issue.");
-      console.log(`focus ${focus(context(args), rest[0])}`);
+      console.log(`focus ${focus(sessionId(args), rest[0])}`);
       return 0;
     }
     case "stage": {
       const name = rest[0];
       if (!name || !(STAGES as readonly string[]).includes(name)) throw new Error(`stage needs one of: ${STAGES.join(", ")}.`);
-      const ctx = context(args);
-      const key = resolveIssue(ctx, str(args.flags.issue));
-      const r = await stage(ctx, name as ProgressStage, key, { end: args.flags.end === true });
-      console.log(`${key}: ${r.shown} (active: ${r.active.join(", ") || "none"})${r.moved ? ` → column ${r.moved}` : ""}`);
+      const r = await stage(sessionId(args), str(args.flags.issue), name as ProgressStage, args.flags.end === true);
+      console.log(`${r.key}: ${r.max} (active: ${r.active.join(", ") || "none"})`);
       return 0;
     }
     case "attention": {
       const value = rest[0];
       if (!value || !isAttention(value)) throw new Error("attention needs working, waiting or stopped.");
-      const { written, lost } = await attention(context(args), value);
-      console.log(`${value} on ${written.length ? written.join(", ") : "no issue"}`);
-      for (const message of lost) console.error(`lock: ${message}`);
-      return lost.length ? 3 : 0;
+      await attention(sessionId(args), value);
+      console.log(value);
+      return 0;
     }
     case "abandon": {
-      const ctx = context(args);
-      const key = resolveIssue(ctx, rest[0]);
-      await abandon(ctx, key);
-      console.log(`abandoned ${key}`);
+      console.log(`abandoned ${await abandon(sessionId(args), rest[0])}`);
+      return 0;
+    }
+    case "flush": {
+      const id = sessionId(args);
+      if (args.flags.loop) await flushLoop(id);
+      else {
+        const r = await flushOnce(id);
+        for (const m of r.lost) console.error(`lock: ${m}`);
+      }
       return 0;
     }
     case "status": {
@@ -133,9 +155,11 @@ async function main(argv: string[]): Promise<number> {
       }
       if (!sessions.length) console.log("no sessions on this machine");
       for (const s of sessions) {
-        console.log(`${s.agent}:${s.machine}:${s.id}  ${s.attention}  last ${s.lastActivity}`);
+        const pending = s.version !== s.flushedVersion ? "  (changes not on GitHub yet)" : "";
+        console.log(`${s.agent}:${s.machine}:${s.id}  ${s.attention}  last ${s.lastActivity}${pending}`);
         for (const [key, i] of Object.entries(s.issues)) {
-          console.log(`  ${key === s.focus ? "*" : " "} ${key}  ${i.max}${i.active.length ? ` (active: ${i.active.join(", ")})` : ""}`);
+          const flags = [i.lost && "lost", i.bind && "bind pending", i.release && "release pending"].filter(Boolean).join(", ");
+          console.log(`  ${key === s.focus ? "*" : " "} ${key}  ${i.max}${i.active.length ? ` (active: ${i.active.join(", ")})` : ""}${flags ? ` [${flags}]` : ""}`);
         }
       }
       return 0;

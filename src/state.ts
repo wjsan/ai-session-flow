@@ -1,5 +1,16 @@
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, writeFileSync } from "node:fs";
+import {
+  closeSync,
+  existsSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  readdirSync,
+  renameSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { homedir, hostname } from "node:os";
 import { join } from "node:path";
 import type { Attention, ProgressStage } from "./stages.js";
@@ -7,8 +18,15 @@ import type { Attention, ProgressStage } from "./stages.js";
 export interface IssueState {
   max: ProgressStage | "abandoned";
   active: ProgressStage[];
-  /** Project item id, cached after the first lookup. */
+  /** Project item and issue node ids, cached after the first lookup. */
   itemId?: string;
+  issueId?: string;
+  /** Bind requested and not yet done on GitHub (the flusher takes the lock). */
+  bind?: { force: boolean; comment: boolean };
+  /** Release requested: write abandoned/stopped and clear the lock. */
+  release?: boolean;
+  /** Another session holds the issue: this session no longer writes to it. */
+  lost?: boolean;
 }
 
 export interface SessionState {
@@ -16,25 +34,37 @@ export interface SessionState {
   agent: string;
   machine: string;
   cwd: string;
+  /** Config file the session uses (found from its cwd when it started). */
+  configPath?: string;
   startedAt: string;
   lastActivity: string;
   attention: Attention;
+  attentionChangedAt: string;
+  /** Write attention without waiting for the debounce (explicit commands, session end). */
+  attentionImmediate?: boolean;
+  /** Process id of the agent (parent of the hooks), for liveness checks. */
+  agentPid?: number;
   /** Issue the session acts on when no branch tells otherwise (spec §6). */
   focus?: string;
   issues: Record<string, IssueState>;
+  /** Incremented at every local change; the flusher runs until flushedVersion catches up. */
+  version: number;
+  flushedVersion: number;
+  /** Messages for the agent/person, shown by the next hook (e.g. a lost lock). */
+  notices: string[];
 }
 
 export function stateDir(): string {
   return process.env.AI_SESSION_FLOW_HOME ?? join(homedir(), ".ai-session-flow");
 }
 
-function sessionsDir(): string {
+export function sessionsDir(): string {
   const dir = join(stateDir(), "sessions");
   mkdirSync(dir, { recursive: true });
   return dir;
 }
 
-function safeName(id: string): string {
+export function safeName(id: string): string {
   return id.replace(/[^A-Za-z0-9._-]/g, "_");
 }
 
@@ -43,38 +73,75 @@ export function sessionKey(s: Pick<SessionState, "agent" | "machine" | "id">): s
   return `${s.agent}:${s.machine}:${s.id}`;
 }
 
-export function newSession(agent: string, id?: string, cwd = process.cwd()): SessionState {
+export function newSession(agent: string, id?: string, cwd = process.cwd(), configPath?: string): SessionState {
   const now = new Date().toISOString();
   return {
     id: id ?? randomUUID(),
     agent,
     machine: hostname(),
     cwd,
+    configPath,
     startedAt: now,
     lastActivity: now,
     attention: "working",
+    attentionChangedAt: now,
     issues: {},
+    version: 0,
+    flushedVersion: 0,
+    notices: [],
   };
 }
 
-export function loadSession(id: string): SessionState | undefined {
-  const file = join(sessionsDir(), `${safeName(id)}.json`);
-  if (!existsSync(file)) return undefined;
-  return JSON.parse(readFileSync(file, "utf8")) as SessionState;
+function sessionFile(id: string): string {
+  return join(sessionsDir(), `${safeName(id)}.json`);
 }
 
-export function saveSession(session: SessionState): void {
-  const file = join(sessionsDir(), `${safeName(session.id)}.json`);
+export function loadSession(id: string): SessionState | undefined {
+  const file = sessionFile(id);
+  if (!existsSync(file)) return undefined;
+  return migrate(JSON.parse(readFileSync(file, "utf8")));
+}
+
+/** Fills fields added after a session file was written by an older version. */
+function migrate(s: SessionState): SessionState {
+  s.attentionChangedAt ??= s.lastActivity;
+  s.version ??= 0;
+  s.flushedVersion ??= 0;
+  s.notices ??= [];
+  return s;
+}
+
+function writeSession(session: SessionState): void {
+  const file = sessionFile(session.id);
   const tmp = `${file}.${process.pid}.tmp`;
   writeFileSync(tmp, JSON.stringify(session, null, 2));
   renameSync(tmp, file);
+}
+
+export function saveSession(session: SessionState): void {
+  withFileLock(sessionFile(session.id) + ".lock", () => writeSession(session));
   writeFileSync(join(stateDir(), "current"), session.id);
+}
+
+/**
+ * Read-modify-write of a session file under a lock: hooks of parallel tool calls
+ * run at the same time and must not lose each other's changes.
+ */
+export function updateSession(
+  id: string,
+  fn: (s: SessionState | undefined) => SessionState | undefined,
+): SessionState | undefined {
+  return withFileLock(sessionFile(id) + ".lock", () => {
+    const next = fn(loadSession(id));
+    if (next) writeSession(next);
+    return next;
+  });
 }
 
 export function listSessions(): SessionState[] {
   return readdirSync(sessionsDir())
     .filter((f) => f.endsWith(".json"))
-    .map((f) => JSON.parse(readFileSync(join(sessionsDir(), f), "utf8")) as SessionState)
+    .map((f) => migrate(JSON.parse(readFileSync(join(sessionsDir(), f), "utf8")) as SessionState))
     .sort((a, b) => b.lastActivity.localeCompare(a.lastActivity));
 }
 
@@ -98,4 +165,52 @@ export function resolveSession(explicit?: string): SessionState {
 function readCurrent(): string | undefined {
   const file = join(stateDir(), "current");
   return existsSync(file) ? readFileSync(file, "utf8").trim() || undefined : undefined;
+}
+
+const LOCK_WAIT_MS = 5000;
+const LOCK_STALE_MS = 15000;
+
+function sleepSync(ms: number): void {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+export function withFileLock<T>(lockPath: string, fn: () => T): T {
+  const deadline = Date.now() + LOCK_WAIT_MS;
+  for (;;) {
+    try {
+      closeSync(openSync(lockPath, "wx"));
+      break;
+    } catch (e: any) {
+      if (e?.code !== "EEXIST") throw e;
+      try {
+        if (Date.now() - statSync(lockPath).mtimeMs > LOCK_STALE_MS) {
+          unlinkSync(lockPath);
+          continue;
+        }
+      } catch {
+        continue; // the lock vanished between the two calls
+      }
+      if (Date.now() > deadline) throw new Error(`Timed out waiting for ${lockPath}.`);
+      sleepSync(10 + Math.random() * 20);
+    }
+  }
+  try {
+    return fn();
+  } finally {
+    try {
+      unlinkSync(lockPath);
+    } catch {
+      // already gone
+    }
+  }
+}
+
+/** True if a process with this pid is running. */
+export function isAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e: any) {
+    return e?.code === "EPERM";
+  }
 }
