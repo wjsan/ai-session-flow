@@ -4,7 +4,7 @@ Track what every AI coding session is doing, right on your GitHub Project board.
 
 When you run dozens of AI sessions in parallel (Claude Code, Codex, Cursor, …), it is hard to tell which ones are still working, which ones are waiting for you and which ones are done. `ai-session-flow` makes each session publish its status on the issue it is working on, so the board becomes the single place to follow all of them.
 
-> **Status:** design phase. The specification is in [docs/spec.md](docs/spec.md). No code yet.
+> **Status:** design phase. The specification is in [docs/spec.md](docs/spec.md) and the validation protocol in [docs/validation.md](docs/validation.md). No code yet.
 
 ## In one picture
 

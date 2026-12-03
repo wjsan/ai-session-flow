@@ -28,7 +28,7 @@ A developer runs many AI sessions at the same time. Each one may be planning, po
 | 3 | **implementation** | changes code. |
 | 4 | **testing** | runs code it changed (build, unit tests, running the changed app). Can start before implementation ends; both can be active. |
 | 5 | **review** | opened a pull request. The AI helps the review: summarizes, answers comments, applies fixes. |
-| 6 | **validation** | the pull request was merged into the validation branch (configurable, e.g. `develop`). The AI writes the validation script, watches logs and hardware while a person tests the installed build, checks that the required tests were done and writes the report. |
+| 6 | **validation** | the pull request was merged into the validation branch (configurable, e.g. `develop`). The AI runs the validation script (see [validation.md](validation.md)), watches logs and hardware while a person tests the installed build, checks that the required tests were done and turns the script into the report. |
 | 7 | **done** | validation finished and the report is on the issue. |
 | — | **abandoned** | the session was dropped, or another session took over the issue (see §6). |
 
@@ -70,7 +70,8 @@ Labels remain an optional backend for repos without a Project (stage only; atten
 **Issue comments** carry the history, written only at meaningful moments, never per tool call:
 
 - session started (agent, machine, how to resume it), and the previous session if this is a handoff;
-- stage entered: review (PR link), validation (validation script), done (validation report);
+- stage entered: review (PR link);
+- the validation script: one comment, drafted at planning, detailed at review, filled at validation until it becomes the report ([validation.md](validation.md));
 - session abandoned or taken over.
 
 ## 6. Binding and locking
@@ -125,8 +126,6 @@ GitHub Project fields + issue comments
 
 ## 11. Open questions
 
-- Format and content of the validation script and the validation report comments.
-- How validation is checked as "really done" (what evidence the AI collects while the person tests).
 - How the stage fields relate to an existing Status column workflow on the board (adopting projects decide).
 - Language of the CLI implementation.
 
