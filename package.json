@@ -1,0 +1,32 @@
+{
+  "name": "ai-session-flow",
+  "version": "0.1.0",
+  "description": "Track the status of every AI coding session on your GitHub Project board",
+  "license": "MIT",
+  "type": "module",
+  "bin": {
+    "ai-session-flow": "dist/src/cli.js"
+  },
+  "files": [
+    "dist/src"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "build": "tsc -p .",
+    "test": "tsc -p . && node --test dist/test/",
+    "prepare": "tsc -p ."
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/wjsan/ai-session-flow.git"
+  },
+  "dependencies": {
+    "yaml": "^2.9.1"
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.7",
+    "typescript": "^5.9.3"
+  }
+}

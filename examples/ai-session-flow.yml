@@ -1,0 +1,46 @@
+# Copy to .ai-session-flow.yml in your repository (or in a folder above several
+# repositories, or to ~/.ai-session-flow/config.yml).
+
+project:
+  owner: my-org        # user or organization that owns the Project
+  number: 1
+
+# Names of the session fields on the Project (defaults shown).
+# fields:
+#   stage: Session stage
+#   attention: Session attention
+#   session: Session
+#   heartbeat: Session heartbeat
+
+# Display names of the stages and attention values (defaults are English).
+# stages:
+#   planning: Planning
+#   experimentation: Experimentation
+#   implementation: Implementation
+#   testing: Testing
+#   review: Review
+#   validation: Validation
+#   done: Done
+#   abandoned: Abandoned
+# attention:
+#   working: 🟢 Working
+#   waiting: 🟡 Waiting
+#   stopped: ⚪ Stopped
+
+# Optional: move your own board column, forward only (spec §5.1).
+board:
+  field: Status
+  map:
+    experimentation: In Progress
+    implementation: In Progress
+    testing: In Progress
+    review: In Review
+    done: Done
+
+validation:
+  branch: main         # pull requests merged here are ready to validate
+  ready: merged        # or release-after-merge, with:
+  # release: { repo: my-org/releases, tag: "-alpha" }
+
+branch_pattern: "^(\d+)-"   # issue number from the branch name
+stale_minutes: 30
