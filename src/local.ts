@@ -48,14 +48,16 @@ export function requestBind(s: SessionState, key: string, opts: { force: boolean
   queueCard(s, key, {}, now);
 }
 
-export function applyStage(s: SessionState, key: string, stage: ProgressStage, now: Date, end = false): void {
+export function applyStage(s: SessionState, key: string, stage: ProgressStage, now: Date, end = false, names?: Record<string, string>): void {
   const issue = s.issues[key];
   if (!issue) throw new Error(`${key} is not bound to this session.`);
   if (!usable(issue)) throw new Error(`${key} was abandoned or taken over by another session; bind it again to resume.`);
+  const from = issue.max;
   const progress = end ? endStage({ max: issue.max as ProgressStage, active: issue.active }, stage) : enterStage({ max: issue.max as ProgressStage, active: issue.active }, stage);
   issue.max = progress.max;
   issue.active = progress.active;
   touch(s, now);
+  if (from !== issue.max && !issue.bind) queueCard(s, key, { events: [`${names?.[from] ?? from} → ${names?.[issue.max] ?? issue.max}`] }, now);
 }
 
 export function requestRelease(s: SessionState, key: string, now: Date): void {

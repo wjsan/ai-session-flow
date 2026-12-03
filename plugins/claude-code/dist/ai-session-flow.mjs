@@ -8416,14 +8416,16 @@ function requestBind(s, key, opts, now) {
   s.focus ??= key;
   queueCard(s, key, {}, now);
 }
-function applyStage(s, key, stage2, now, end = false) {
+function applyStage(s, key, stage2, now, end = false, names) {
   const issue = s.issues[key];
   if (!issue) throw new Error(`${key} is not bound to this session.`);
   if (!usable(issue)) throw new Error(`${key} was abandoned or taken over by another session; bind it again to resume.`);
+  const from = issue.max;
   const progress = end ? endStage({ max: issue.max, active: issue.active }, stage2) : enterStage({ max: issue.max, active: issue.active }, stage2);
   issue.max = progress.max;
   issue.active = progress.active;
   touch(s, now);
+  if (from !== issue.max && !issue.bind) queueCard(s, key, { events: [`${names?.[from] ?? from} \u2192 ${names?.[issue.max] ?? issue.max}`] }, now);
 }
 function requestRelease(s, key, now) {
   const issue = s.issues[key];
@@ -8570,7 +8572,7 @@ async function stage(id, issueText, name, end, cwd = process.cwd()) {
   let key = "";
   const s = mutate(id, (x) => {
     key = resolveIssue(x, issueText, cwd);
-    applyStage(x, key, name, /* @__PURE__ */ new Date(), end);
+    applyStage(x, key, name, /* @__PURE__ */ new Date(), end, sessionConfig(x).stages);
   });
   await flushAndCheck(id, key);
   return { key, max: s.issues[key].max, active: s.issues[key].active };

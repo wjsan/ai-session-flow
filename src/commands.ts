@@ -84,7 +84,7 @@ export async function stage(id: string, issueText: string | undefined, name: Pro
   let key = "";
   const s = mutate(id, (x) => {
     key = resolveIssue(x, issueText, cwd);
-    applyStage(x, key, name, new Date(), end);
+    applyStage(x, key, name, new Date(), end, sessionConfig(x).stages);
   });
   await flushAndCheck(id, key);
   return { key, max: s.issues[key].max, active: s.issues[key].active };
