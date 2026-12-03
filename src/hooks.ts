@@ -5,10 +5,10 @@
  */
 import { compilePatterns, classifyTool } from "./classify.js";
 import { findConfigPath, parseConfig, type Config } from "./config.js";
-import { ensureFlusher } from "./flush.js";
+import { flushLoop, flushOnce } from "./flush.js";
 import { gitInfo } from "./git.js";
 import { applyEffect, setAttention, touch, usable } from "./local.js";
-import { newSession, updateSession, type SessionState } from "./state.js";
+import { loadSession, newSession, updateSession, type SessionState } from "./state.js";
 import { readFileSync } from "node:fs";
 
 export interface HookInput {
@@ -50,8 +50,6 @@ export function handleHook(input: HookInput, script: string, now = new Date()): 
     return s;
   });
   if (!session || !config) return {};
-
-  if (session.version !== session.flushedVersion) ensureFlusher(session.id, script);
 
   switch (event) {
     case "SessionStart":
@@ -132,4 +130,19 @@ function sessionStartContext(s: SessionState, config: Config, script: string): s
     `Other commands: focus <issue>, abandon [<issue>], status (always pass --session ${s.id}).`,
   ];
   return lines.join("\n");
+}
+
+/**
+ * The async hook: sends the session to GitHub without blocking the agent.
+ * At session end there may be no later chance, so it flushes once right away.
+ */
+export async function handleFlushHook(input: HookInput): Promise<void> {
+  if (!input?.session_id) return;
+  const s = loadSession(input.session_id);
+  if (!s?.configPath) return;
+  if (input.hook_event_name === "SessionEnd") {
+    await flushOnce(s.id);
+    return;
+  }
+  if (s.version !== s.flushedVersion) await flushLoop(s.id);
 }

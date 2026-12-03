@@ -2,7 +2,6 @@
  * Sends a session's local state to GitHub. Hooks never call GitHub: they change
  * the session file and start a detached flusher, which batches the writes.
  */
-import { spawn } from "node:child_process";
 import { closeSync, openSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { loadConfig, parseConfig, type Config } from "./config.js";
@@ -232,70 +231,78 @@ function pidFile(id: string): string {
   return join(sessionsDir(), `${safeName(id)}.flush.pid`);
 }
 
-/** Background flusher: one per session, exits when everything is on GitHub. */
+/**
+ * Flusher: one per session at a time, exits when everything is on GitHub.
+ * Runs inside an async (non-blocking) agent hook, so no detached process and
+ * no console window is ever created.
+ */
 export async function flushLoop(id: string): Promise<void> {
+  for (let round = 0; round < 20; round++) {
+    if (!acquire(id)) return; // another flusher of this session is running
+    let failed = false;
+    try {
+      failed = !(await flushUntilClean(id));
+    } finally {
+      release(id);
+    }
+    // a hook may have changed the session while this flusher was releasing
+    const s = loadSession(id);
+    if (failed || !s || s.version === s.flushedVersion) return;
+  }
+}
+
+function acquire(id: string): boolean {
   const file = pidFile(id);
   try {
     closeSync(openSync(file, "wx"));
   } catch {
-    const pid = Number(readFileSync(file, "utf8"));
-    if (pid && isAlive(pid) && pid !== process.pid) return;
+    try {
+      const pid = Number(readFileSync(file, "utf8"));
+      if (pid && pid !== process.pid && isAlive(pid)) return false;
+    } catch {
+      return false;
+    }
   }
   writeFileSync(file, String(process.pid));
-  let failures = 0;
+  return true;
+}
+
+function release(id: string): void {
+  const file = pidFile(id);
   try {
-    for (;;) {
-      await sleep(MIN_INTERVAL_MS); // coalesce bursts of hooks into one flush
-      const s = loadSession(id);
-      if (!s) return;
-      try {
-        const r = await flushOnce(id);
-        failures = 0;
-        const after = loadSession(id);
-        if (!after) return;
-        if (r.retryAt) {
-          await sleep(Math.max(0, r.retryAt - Date.now()));
-          continue;
-        }
-        if (after.version === after.flushedVersion) return;
-      } catch (e) {
-        failures += 1;
-        if (failures >= 3) {
-          const msg = e instanceof Error ? e.message : String(e);
-          updateSession(id, (x) => {
-            if (x) x.notices.push(`ai-session-flow could not update GitHub: ${msg}`);
-            return x;
-          });
-          return;
-        }
-        await sleep(MIN_INTERVAL_MS * 2 ** failures);
-      }
-    }
-  } finally {
-    try {
-      if (readFileSync(file, "utf8") === String(process.pid)) unlinkSync(file);
-    } catch {
-      // already gone
-    }
-    // a hook may have changed the session while this flusher was about to exit
-    const s = loadSession(id);
-    if (s && s.version !== s.flushedVersion && failures < 3) ensureFlusher(id);
+    if (readFileSync(file, "utf8") === String(process.pid)) unlinkSync(file);
+  } catch {
+    // already gone
   }
 }
 
-/** Starts the background flusher for a session unless one is running. */
-export function ensureFlusher(id: string, script = process.argv[1]): void {
-  try {
-    const pid = Number(readFileSync(pidFile(id), "utf8"));
-    if (pid && isAlive(pid)) return;
-  } catch {
-    // no flusher
+/** Returns false when GitHub could not be reached (a notice is left for the agent). */
+async function flushUntilClean(id: string): Promise<boolean> {
+  let failures = 0;
+  for (;;) {
+    await sleep(MIN_INTERVAL_MS); // coalesce bursts of hooks into one flush
+    if (!loadSession(id)) return true;
+    try {
+      const r = await flushOnce(id);
+      failures = 0;
+      const after = loadSession(id);
+      if (!after) return true;
+      if (r.retryAt) {
+        await sleep(Math.max(0, r.retryAt - Date.now()));
+        continue;
+      }
+      if (after.version === after.flushedVersion) return true;
+    } catch (e) {
+      failures += 1;
+      if (failures >= 3) {
+        const msg = e instanceof Error ? e.message : String(e);
+        updateSession(id, (x) => {
+          if (x) x.notices.push(`ai-session-flow could not update GitHub: ${msg}`);
+          return x;
+        });
+        return false;
+      }
+      await sleep(MIN_INTERVAL_MS * 2 ** failures);
+    }
   }
-  const child = spawn(process.execPath, [script, "flush", "--session", id, "--loop"], {
-    detached: true,
-    stdio: "ignore",
-    windowsHide: true,
-    env: process.env,
-  });
-  child.unref();
 }

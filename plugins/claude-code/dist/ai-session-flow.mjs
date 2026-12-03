@@ -7511,7 +7511,6 @@ function parseConfig(text, path) {
 }
 
 // src/flush.ts
-import { spawn } from "node:child_process";
 import { closeSync as closeSync2, openSync as openSync2, readFileSync as readFileSync3, unlinkSync as unlinkSync2, writeFileSync as writeFileSync2 } from "node:fs";
 import { join as join3 } from "node:path";
 
@@ -8013,65 +8012,68 @@ function pidFile(id) {
   return join3(sessionsDir(), `${safeName(id)}.flush.pid`);
 }
 async function flushLoop(id) {
+  for (let round = 0; round < 20; round++) {
+    if (!acquire(id)) return;
+    let failed = false;
+    try {
+      failed = !await flushUntilClean(id);
+    } finally {
+      release(id);
+    }
+    const s = loadSession(id);
+    if (failed || !s || s.version === s.flushedVersion) return;
+  }
+}
+function acquire(id) {
   const file = pidFile(id);
   try {
     closeSync2(openSync2(file, "wx"));
   } catch {
-    const pid = Number(readFileSync3(file, "utf8"));
-    if (pid && isAlive(pid) && pid !== process.pid) return;
+    try {
+      const pid = Number(readFileSync3(file, "utf8"));
+      if (pid && pid !== process.pid && isAlive(pid)) return false;
+    } catch {
+      return false;
+    }
   }
   writeFileSync2(file, String(process.pid));
-  let failures = 0;
-  try {
-    for (; ; ) {
-      await sleep(MIN_INTERVAL_MS);
-      const s = loadSession(id);
-      if (!s) return;
-      try {
-        const r = await flushOnce(id);
-        failures = 0;
-        const after = loadSession(id);
-        if (!after) return;
-        if (r.retryAt) {
-          await sleep(Math.max(0, r.retryAt - Date.now()));
-          continue;
-        }
-        if (after.version === after.flushedVersion) return;
-      } catch (e) {
-        failures += 1;
-        if (failures >= 3) {
-          const msg = e instanceof Error ? e.message : String(e);
-          updateSession(id, (x) => {
-            if (x) x.notices.push(`ai-session-flow could not update GitHub: ${msg}`);
-            return x;
-          });
-          return;
-        }
-        await sleep(MIN_INTERVAL_MS * 2 ** failures);
-      }
-    }
-  } finally {
-    try {
-      if (readFileSync3(file, "utf8") === String(process.pid)) unlinkSync2(file);
-    } catch {
-    }
-    const s = loadSession(id);
-    if (s && s.version !== s.flushedVersion && failures < 3) ensureFlusher(id);
-  }
+  return true;
 }
-function ensureFlusher(id, script = process.argv[1]) {
+function release(id) {
+  const file = pidFile(id);
   try {
-    const pid = Number(readFileSync3(pidFile(id), "utf8"));
-    if (pid && isAlive(pid)) return;
+    if (readFileSync3(file, "utf8") === String(process.pid)) unlinkSync2(file);
   } catch {
   }
-  const child = spawn(process.execPath, [script, "flush", "--session", id, "--loop"], {
-    detached: true,
-    stdio: "ignore",
-    windowsHide: true,
-    env: process.env
-  });
-  child.unref();
+}
+async function flushUntilClean(id) {
+  let failures = 0;
+  for (; ; ) {
+    await sleep(MIN_INTERVAL_MS);
+    if (!loadSession(id)) return true;
+    try {
+      const r = await flushOnce(id);
+      failures = 0;
+      const after = loadSession(id);
+      if (!after) return true;
+      if (r.retryAt) {
+        await sleep(Math.max(0, r.retryAt - Date.now()));
+        continue;
+      }
+      if (after.version === after.flushedVersion) return true;
+    } catch (e) {
+      failures += 1;
+      if (failures >= 3) {
+        const msg = e instanceof Error ? e.message : String(e);
+        updateSession(id, (x) => {
+          if (x) x.notices.push(`ai-session-flow could not update GitHub: ${msg}`);
+          return x;
+        });
+        return false;
+      }
+      await sleep(MIN_INTERVAL_MS * 2 ** failures);
+    }
+  }
 }
 
 // src/git.ts
@@ -8378,7 +8380,6 @@ function handleHook(input, script, now = /* @__PURE__ */ new Date()) {
     return s;
   });
   if (!session || !config) return {};
-  if (session.version !== session.flushedVersion) ensureFlusher(session.id, script);
   switch (event) {
     case "SessionStart":
       return { stdout: sessionStartContext(session, config, script) };
@@ -8452,6 +8453,16 @@ function sessionStartContext(s, config, script) {
   ];
   return lines.join("\n");
 }
+async function handleFlushHook(input) {
+  if (!input?.session_id) return;
+  const s = loadSession(input.session_id);
+  if (!s?.configPath) return;
+  if (input.hook_event_name === "SessionEnd") {
+    await flushOnce(s.id);
+    return;
+  }
+  if (s.version !== s.flushedVersion) await flushLoop(s.id);
+}
 
 // src/init.ts
 var STAGE_COLORS = {
@@ -8513,7 +8524,7 @@ async function init(config, dryRun = false) {
 }
 
 // src/version.ts
-var VERSION = "0.2.0";
+var VERSION = "0.2.1";
 
 // src/cli.ts
 var HELP = `ai-session-flow ${VERSION} \u2014 track AI coding sessions on a GitHub Project board
@@ -8534,6 +8545,7 @@ Usage: ai-session-flow <command> [options]
   status [--json]                  list the sessions on this machine
   flush [--loop]                   send the session's pending changes to GitHub
   hook                             handle an agent hook event (JSON on stdin); used by the plugins
+  hook-flush                       send the session to GitHub from an async hook (JSON on stdin)
 
 Common options:
   --session <id>                   session to act on (default: $AI_SESSION_FLOW_SESSION, then the last one used)
@@ -8575,6 +8587,15 @@ async function runHook() {
     const input = JSON.parse(await readStdin());
     const out = handleHook(input, process.argv[1]);
     if (out.stdout) process.stdout.write(out.stdout);
+    if (input.hook_event_name === "SessionEnd") await handleFlushHook(input);
+  } catch (e) {
+    if (process.env.AI_SESSION_FLOW_DEBUG) console.error(e);
+  }
+  return 0;
+}
+async function runFlushHook() {
+  try {
+    await handleFlushHook(JSON.parse(await readStdin()));
   } catch (e) {
     if (process.env.AI_SESSION_FLOW_DEBUG) console.error(e);
   }
@@ -8584,6 +8605,7 @@ async function main(argv) {
   const args = parseArgs(argv);
   const [command, ...rest] = args.positional;
   if (command === "hook") return runHook();
+  if (command === "hook-flush") return runFlushHook();
   if (!command || command === "help" || args.flags.help) {
     console.log(HELP);
     return 0;

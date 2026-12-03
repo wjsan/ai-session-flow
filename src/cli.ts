@@ -2,7 +2,7 @@
 import { loadConfig } from "./config.js";
 import { abandon, attention, bind, focus, LockError, stage, start } from "./commands.js";
 import { flushLoop, flushOnce } from "./flush.js";
-import { handleHook, type HookInput } from "./hooks.js";
+import { handleFlushHook, handleHook, type HookInput } from "./hooks.js";
 import { init } from "./init.js";
 import { isAttention, STAGES, type ProgressStage } from "./stages.js";
 import { listSessions, resolveSession } from "./state.js";
@@ -26,6 +26,7 @@ Usage: ai-session-flow <command> [options]
   status [--json]                  list the sessions on this machine
   flush [--loop]                   send the session's pending changes to GitHub
   hook                             handle an agent hook event (JSON on stdin); used by the plugins
+  hook-flush                       send the session to GitHub from an async hook (JSON on stdin)
 
 Common options:
   --session <id>                   session to act on (default: $AI_SESSION_FLOW_SESSION, then the last one used)
@@ -79,6 +80,17 @@ async function runHook(): Promise<number> {
     const input = JSON.parse(await readStdin()) as HookInput;
     const out = handleHook(input, process.argv[1]);
     if (out.stdout) process.stdout.write(out.stdout);
+    // at session end there is no later hook: send the final state now
+    if (input.hook_event_name === "SessionEnd") await handleFlushHook(input);
+  } catch (e) {
+    if (process.env.AI_SESSION_FLOW_DEBUG) console.error(e);
+  }
+  return 0;
+}
+
+async function runFlushHook(): Promise<number> {
+  try {
+    await handleFlushHook(JSON.parse(await readStdin()) as HookInput);
   } catch (e) {
     if (process.env.AI_SESSION_FLOW_DEBUG) console.error(e);
   }
@@ -90,6 +102,7 @@ async function main(argv: string[]): Promise<number> {
   const [command, ...rest] = args.positional;
 
   if (command === "hook") return runHook();
+  if (command === "hook-flush") return runFlushHook();
   if (!command || command === "help" || args.flags.help) {
     console.log(HELP);
     return 0;
