@@ -70,6 +70,7 @@ Labels remain an optional backend for repos without a Project (stage only; atten
 **Issue comments** carry the history, written only at meaningful moments, never per tool call:
 
 - session started (agent, machine, how to resume it), and the previous session if this is a handoff;
+- the session checkpoint: one comment per session, rewritten at each stage change (§8);
 - stage entered: review (PR link);
 - the validation script: one comment, drafted at planning, detailed at review, filled at validation until it becomes the report ([validation.md](validation.md));
 - session abandoned or taken over.
@@ -77,7 +78,8 @@ Labels remain an optional backend for repos without a Project (stage only; atten
 ## 6. Binding and locking
 
 - **Every session is bound to at least one issue.** A session that starts without one asks which issue to use, or creates one.
-- **One active session per issue.** Binding writes the `Session` field. If another live session already holds the issue, the binding is refused with a message naming that session.
+- **One active session per issue.** Binding writes the `Session` field. If another live session already holds the issue, the binding is refused with a message naming that session, unless the person explicitly confirms a forced takeover (§8).
+- **Losing the lock.** Before every write, the CLI checks that the `Session` field still names this session. If another session took over, this session stops writing to GitHub and tells the person in the chat which session holds the issue now.
 - **Parallel work → sub-issues.** If two sessions need to work on the same subject, split it into sub-issues.
 - **Handoff.** A new session can bind to an issue at any stage (for example, a validation session after the merge). It takes the lock, marks the previous session as abandoned on that issue if it was still holding it, and comments with a link to it.
 - **Which issue does an action belong to?**
@@ -91,14 +93,25 @@ A session can die without notice (terminal closed, crash). Every write updates `
 - it is shown as ⚪ stopped by reconciliation;
 - its lock can be taken by another session without confirmation.
 
-## 8. Reconciliation
+## 8. Checkpoints and moving between machines
+
+A session lives on one machine. Its conversation and any work not pushed stay there. The status does not: it is on GitHub. To let another machine (or another agent) continue:
+
+- **Checkpoint comment.** At each stage change the session rewrites its checkpoint comment on the issue: where it is, what was tried and ruled out, what is next, and open questions. A session that takes over reads it first. It replaces most of the lost conversation.
+- **Automatic push.** At each checkpoint the session commits nothing on its own, but pushes the issue branch, so its commits never stay only on one machine. Uncommitted changes still stay local; the checkpoint lists them (files changed) so the next session knows something may be left behind.
+- **Taking over from another machine:**
+  - previous session stale (§7): the new session takes the issue, marks the previous one as abandoned and links to it;
+  - previous session still live: only after the person explicitly confirms a forced takeover. The previous session finds out at its next write (§6) and stops.
+- **Continuing the same session remotely** (e.g. an agent's own remote-control feature) is an alternative when available; nothing in this spec depends on it.
+
+## 9. Reconciliation
 
 Some changes happen with no session open, mainly the merge of the pull request.
 
 - **Required — CLI sync.** `ai-session-flow sync` checks every bound issue on the Project: pull request merged into the validation branch → stage validation, attention ⚪; stale heartbeats → ⚪. It runs automatically when any session starts.
 - **Optional — scheduled workflow.** A reusable GitHub Actions workflow runs the same sync on a schedule (e.g. every 30 min), so the board is current even when no session is open. It is installed in **one** repository, not in every repo, and needs a token that can write the Project (fine-grained PAT or GitHub App), since the default Actions token cannot write organization Projects.
 
-## 9. Architecture
+## 10. Architecture
 
 ```
 agent (Claude Code, Codex, Cursor, …)
@@ -117,14 +130,14 @@ GitHub Project fields + issue comments
   - **Agents without hooks:** an `AGENTS.md` snippet telling the agent to call the CLI at each transition. Less reliable, still useful.
 - **Command classification** (which shell command means experimentation or testing) is configurable per project.
 
-## 10. Configuration (draft)
+## 11. Configuration (draft)
 
 - Project (owner + number), field names and option names (so stages can be shown in any language).
 - Validation branch and branch-to-issue pattern.
 - Stale threshold, attention debounce, scheduled sync interval.
 - Command classification patterns.
 
-## 11. Open questions
+## 12. Open questions
 
 - How the stage fields relate to an existing Status column workflow on the board (adopting projects decide).
 - Language of the CLI implementation.
