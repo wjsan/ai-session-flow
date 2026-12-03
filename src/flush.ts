@@ -6,8 +6,8 @@ import { closeSync, openSync, readFileSync, unlinkSync, writeFileSync } from "no
 import { join } from "node:path";
 import { loadConfig, parseConfig, type Config } from "./config.js";
 import { parseIssueRef } from "./issue-ref.js";
-import { publishCheckpoint } from "./checkpoint.js";
-import { addComment, forwardColumn, getOrAddItem, getProject, writeFields, type FieldWrite, type FieldValues, type ProjectInfo } from "./project.js";
+import { branchLine, publishCard } from "./card.js";
+import { forwardColumn, getOrAddItem, getProject, writeFields, type FieldWrite, type FieldValues, type ProjectInfo } from "./project.js";
 import { isStage, stageOrder, type ProgressStage, type Stage } from "./stages.js";
 import { isAlive, loadSession, safeName, sessionKey, sessionsDir, updateSession, type IssueState, type SessionState } from "./state.js";
 
@@ -39,8 +39,8 @@ export interface IssuePlan {
   set: Record<string, string | null>;
   /** The issue is held by another session: no writes, tell the person. */
   lost?: string;
-  /** Session start comment to post. */
-  comment?: string;
+  /** Card event for a session that took the issue. */
+  started?: string;
   /** Stages after a bind (merged with what the board already showed). */
   stages?: { max: ProgressStage; active: ProgressStage[] };
   /** Bind or release done. */
@@ -80,7 +80,7 @@ export function planIssue(
     plan.settled = true;
     if (holder !== me) {
       plan.set[f.session] = me;
-      if (issue.bind.comment) plan.comment = startComment(config, s, max, holder ? { key: holder, how: isStale(config, remote[f.heartbeat], now) ? "stale" : "forced" } : undefined);
+      plan.started = startEvent(config, s, max, holder ? { key: holder, how: isStale(config, remote[f.heartbeat], now) ? "stale" : "forced" } : undefined);
     }
   } else if (holder !== me) {
     plan.lost = holder
@@ -119,17 +119,11 @@ export function planIssue(
   return plan;
 }
 
-function startComment(config: Config, s: SessionState, stage: Stage, previous?: { key: string; how: "stale" | "forced" }): string {
-  const lines = [
-    "<!-- ai-session-flow:session-start -->",
-    `🤖 **Session started** at stage **${config.stages[stage]}**`,
-    "",
-    `- Session: \`${sessionKey(s)}\``,
-    `- Agent: ${s.agent} · Machine: ${s.machine}`,
-  ];
-  if (s.agent === "claude-code") lines.push(`- Resume on that machine: \`claude --resume ${s.id}\``);
-  if (previous) lines.push(`- Took over from \`${previous.key}\` (${previous.how === "stale" ? "no activity, stale" : "forced takeover"}).`);
-  return lines.join("\n");
+function startEvent(config: Config, s: SessionState, stage: Stage, previous?: { key: string; how: "stale" | "forced" }): string {
+  let text = `session \`${sessionKey(s)}\` started at ${config.stages[stage]}`;
+  if (s.agent === "claude-code") text += ` (resume on ${s.machine}: \`claude --resume ${s.id}\`)`;
+  if (previous) text += ` — took over from \`${previous.key}\` (${previous.how === "stale" ? "no activity" : "forced"})`;
+  return text;
 }
 
 export interface FlushResult {
@@ -152,7 +146,6 @@ export async function flushOnce(id: string, now = () => new Date()): Promise<Flu
   const boardOptions = config.board ? project.fields.get(config.board.field)?.options : undefined;
 
   const writes: FieldWrite[] = [];
-  const comments: { issueId: string; body: string }[] = [];
   const outcomes = new Map<string, { plan: IssuePlan; itemId: string; issueId: string }>();
   let retryAt: number | undefined;
 
@@ -165,7 +158,6 @@ export async function flushOnce(id: string, now = () => new Date()): Promise<Flu
     for (const [field, value] of Object.entries(plan.set)) {
       writes.push(value === null ? { itemId: item.itemId, field, clear: true } : project.fields.get(field)?.dataType === "SINGLE_SELECT" ? { itemId: item.itemId, field, option: value } : { itemId: item.itemId, field, text: value });
     }
-    if (plan.comment) comments.push({ issueId: item.issueId, body: plan.comment });
     if (plan.retryAt) retryAt = Math.min(retryAt ?? Infinity, plan.retryAt);
   }
 
@@ -177,23 +169,35 @@ export async function flushOnce(id: string, now = () => new Date()): Promise<Flu
     const check = await getOrAddItem(project, parseIssueRef(key), [config.fields.session]);
     if (check.values[config.fields.session] !== sessionKey(snapshot)) {
       o.plan.lost = `${key} was bound by session ${check.values[config.fields.session]} at the same time. This session did not bind it.`;
-      o.plan.comment = undefined;
+      o.plan.started = undefined;
     }
   }
-  for (const c of comments) {
-    const owner = [...outcomes.values()].find((o) => o.issueId === c.issueId);
-    if (owner && !owner.plan.lost) await addComment(c.issueId, c.body);
-  }
-
-  // checkpoints written by the agent: publish the comment and push the issue branch
+  // the card (spec §8): when the turn is over (the report is the agent's last reply),
+  // when a session took the issue, or when it was released
   const published = new Map<string, string>();
   for (const [key, o] of outcomes) {
     const issue = snapshot.issues[key];
-    if (o.plan.lost || !issue.checkpoint) continue;
-    // after a bind settled in this pass, the stages are the merged ones
-    const view = o.plan.stages ? { ...issue, max: o.plan.stages.max, active: o.plan.stages.active } : issue;
-    await publishCheckpoint(config, project, snapshot, key, view, issue.checkpoint.summary, issue.checkpoint.at);
-    published.set(key, issue.checkpoint.at);
+    if (o.plan.lost) continue;
+    // mid-turn only the start of a session is published; the rest waits for the end of the turn
+    const turnOver = snapshot.attention !== "working" || !!issue.release;
+    const card = turnOver ? issue.card : undefined;
+    if (!card && !o.plan.started) continue;
+    const max = o.plan.stages?.max ?? issue.max;
+    const ref = parseIssueRef(key);
+    await publishCard(
+      ref,
+      {
+        stage: max === "abandoned" ? config.stages.abandoned : config.stages[max],
+        session: issue.release ? undefined : sessionKey(snapshot),
+        branch: branchLine(config, ref, issue.root, snapshot.machine),
+        request: card?.request,
+        report: card?.report,
+        events: [...(o.plan.started ? [o.plan.started] : []), ...(card?.events ?? [])],
+        at: now().toISOString(),
+      },
+      { notify: card?.notify },
+    );
+    if (card) published.set(key, card.at);
   }
 
   const lost: string[] = [];
@@ -225,8 +229,8 @@ export async function flushOnce(id: string, now = () => new Date()): Promise<Flu
         issue.bind = undefined;
         issue.release = undefined;
       }
-      // a newer checkpoint written meanwhile stays queued
-      if (issue.checkpoint && published.get(key) === issue.checkpoint.at) issue.checkpoint = undefined;
+      // a newer card update queued meanwhile stays queued
+      if (issue.card && published.get(key) === issue.card.at) issue.card = undefined;
     }
     if (!retryAt) s.attentionImmediate = false;
     s.flushedVersion = Math.max(s.flushedVersion, snapshot.version);

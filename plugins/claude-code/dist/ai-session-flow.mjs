@@ -6039,9 +6039,9 @@ var require_lexer = __commonJS({
         }
       }
       *parseQuotedScalar() {
-        const quote = this.charAt(0);
-        let end = this.buffer.indexOf(quote, this.pos + 1);
-        if (quote === "'") {
+        const quote2 = this.charAt(0);
+        let end = this.buffer.indexOf(quote2, this.pos + 1);
+        if (quote2 === "'") {
           while (end !== -1 && this.buffer[end + 1] === "'")
             end = this.buffer.indexOf("'", end + 2);
         } else {
@@ -7545,7 +7545,7 @@ function issueFromBranch(branch, pattern) {
   return m?.[1] ? Number(m[1]) : void 0;
 }
 
-// src/checkpoint.ts
+// src/card.ts
 import { execFileSync as execFileSync2 } from "node:child_process";
 
 // src/git.ts
@@ -7643,6 +7643,132 @@ async function graphql(query, variables = {}) {
     throw new GraphQLError(msg);
   }
   return body.data;
+}
+
+// src/card.ts
+var MARKER = "<!-- ai-session-flow:card -->";
+var DATA = /<!-- ai-session-flow:card-data ([A-Za-z0-9+/=]+) -->/;
+var MAX_HISTORY = 15;
+function mergeCard(previous, u) {
+  const history = [...previous?.history ?? [], ...(u.events ?? []).map((text) => ({ at: u.at, text }))].slice(-MAX_HISTORY);
+  return {
+    stage: u.stage ?? previous?.stage,
+    session: u.session ?? previous?.session,
+    branch: u.branch ?? previous?.branch,
+    request: u.request ?? previous?.request,
+    report: u.report ?? previous?.report,
+    history
+  };
+}
+function when(iso) {
+  return iso.slice(0, 16).replace("T", " ") + " UTC";
+}
+function quote(text) {
+  return text.split(/\r?\n/).map((l) => `> ${l}`).join("\n");
+}
+function renderCard(d, at) {
+  const encoded = Buffer.from(JSON.stringify(d), "utf8").toString("base64");
+  const lines = [MARKER, `\u{1F916} **ai-session-flow** \xB7 **${d.stage ?? "?"}** \xB7 updated ${when(at)}`, ""];
+  const meta = [d.session && `Session \`${d.session}\``, d.branch].filter(Boolean);
+  if (meta.length) lines.push(meta.join(" \xB7 "), "");
+  if (d.request) lines.push("**Last request**", quote(d.request), "");
+  if (d.report) lines.push("**Last report**", quote(d.report), "");
+  if (d.history.length) {
+    lines.push("<details><summary>History</summary>", "");
+    for (const h of d.history) lines.push(`- ${when(h.at)} \u2014 ${h.text}`);
+    lines.push("", "</details>");
+  }
+  lines.push(`<!-- ai-session-flow:card-data ${encoded} -->`);
+  return lines.join("\n");
+}
+function readCardData(body) {
+  const m = DATA.exec(body);
+  if (!m) return void 0;
+  try {
+    return JSON.parse(Buffer.from(m[1], "base64").toString("utf8"));
+  } catch {
+    return void 0;
+  }
+}
+function summarize(text, max = 700) {
+  if (!text) return void 0;
+  const clean = text.replace(/<!--[\s\S]*?-->/g, "").replace(/```[\s\S]*?```/g, "[code]").replace(/\n{3,}/g, "\n\n").trim();
+  if (!clean) return void 0;
+  if (clean.length <= max) return clean;
+  const cut = clean.slice(0, max);
+  const para = cut.lastIndexOf("\n\n");
+  return (para > max / 2 ? cut.slice(0, para) : cut.slice(0, cut.lastIndexOf(" "))) + " \u2026";
+}
+function oneLine(text, max = 200) {
+  if (!text) return void 0;
+  const t = text.replace(/\s+/g, " ").trim();
+  return t.length > max ? t.slice(0, max - 1) + "\u2026" : t || void 0;
+}
+var BIND = /<!--\s*ai-session-flow:bind\s+([^\s/#]+\/[^\s/#]+#\d+)\s*-->/g;
+function parseBindMarkers(text) {
+  if (!text) return [];
+  return [...text.matchAll(BIND)].map((m) => formatRef(parseIssueRef(m[1])));
+}
+function gitOut(root, args) {
+  try {
+    return execFileSync2("git", args, { cwd: root, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], windowsHide: true }).trim();
+  } catch {
+    return void 0;
+  }
+}
+function pushBranch(root, branch) {
+  const upstream = gitOut(root, ["rev-parse", "--abbrev-ref", `${branch}@{upstream}`]);
+  if (upstream && gitOut(root, ["rev-list", "--count", `${upstream}..${branch}`]) === "0") return "pushed \u2713";
+  try {
+    execFileSync2("git", upstream ? ["push", "origin", branch] : ["push", "-u", "origin", branch], {
+      cwd: root,
+      stdio: ["ignore", "pipe", "pipe"],
+      windowsHide: true
+    });
+    return "pushed \u2713";
+  } catch (e) {
+    const msg = String(e?.stderr ?? e?.message ?? e).trim().split(/\r?\n/).pop();
+    return `\u26A0\uFE0F push failed: ${msg}`;
+  }
+}
+function branchLine(config, ref, root, machine) {
+  if (!root) return void 0;
+  const git = gitInfo(root);
+  if (!git?.branch || git.owner !== ref.owner || git.repo !== ref.repo || issueFromBranch(git.branch, config.branchPattern) !== ref.number) return void 0;
+  const push = pushBranch(git.root, git.branch);
+  const head = gitOut(git.root, ["rev-parse", "--short", "HEAD"]);
+  const dirty = gitOut(git.root, ["status", "--porcelain"])?.split(/\r?\n/).filter(Boolean).map((l) => l.slice(3)) ?? [];
+  const parts = [`branch \`${git.branch}\` @ \`${head ?? "?"}\``, push];
+  if (dirty.length) parts.push(`\u26A0\uFE0F uncommitted on ${machine}: ${dirty.slice(0, 8).map((d) => `\`${d}\``).join(", ")}${dirty.length > 8 ? ` +${dirty.length - 8}` : ""}`);
+  return parts.join(" \xB7 ");
+}
+async function publishCard(ref, update, opts = {}) {
+  const data = await graphql(
+    `query($owner: String!, $repo: String!, $number: Int!) {
+      repository(owner: $owner, name: $repo) { issue(number: $number) { id comments(last: 100) { nodes { id body isMinimized } } } }
+    }`,
+    { owner: ref.owner, repo: ref.repo, number: ref.number }
+  );
+  const issue = data.repository?.issue;
+  if (!issue) throw new Error(`Issue ${formatRef(ref)} not found.`);
+  const comments = issue.comments.nodes;
+  let cardIndex = -1;
+  for (let i = comments.length - 1; i >= 0; i--) {
+    if (!comments[i].isMinimized && comments[i].body.includes(MARKER)) {
+      cardIndex = i;
+      break;
+    }
+  }
+  const current = cardIndex >= 0 ? comments[cardIndex] : void 0;
+  const body = renderCard(mergeCard(current ? readCardData(current.body) : void 0, update), update.at);
+  if (current && cardIndex === comments.length - 1 && !opts.notify) {
+    await graphql(`mutation($id: ID!, $b: String!) { updateIssueComment(input: { id: $id, body: $b }) { clientMutationId } }`, { id: current.id, b: body });
+    return;
+  }
+  await graphql(`mutation($s: ID!, $b: String!) { addComment(input: { subjectId: $s, body: $b }) { clientMutationId } }`, { s: issue.id, b: body });
+  if (current) {
+    await graphql(`mutation($id: ID!) { minimizeComment(input: { subjectId: $id, classifier: OUTDATED }) { clientMutationId } }`, { id: current.id });
+  }
 }
 
 // src/project.ts
@@ -7750,12 +7876,6 @@ async function writeFields(project, writes) {
 ${parts.join("\n")}
 }`);
 }
-async function addComment(subjectId, body) {
-  await graphql(
-    `mutation($s: ID!, $b: String!) { addComment(input: { subjectId: $s, body: $b }) { clientMutationId } }`,
-    { s: subjectId, b: body }
-  );
-}
 function forwardColumn(options, current, target) {
   const targetIndex = options.findIndex((o) => o.name === target);
   if (targetIndex < 0) throw new Error(`Board column "${target}" does not exist.`);
@@ -7861,30 +7981,6 @@ async function latestReleases(repo, count = 30) {
     { owner, name, count }
   );
   return (data.repository?.releases.nodes ?? []).filter((r) => !r.isDraft && r.publishedAt).map((r) => ({ tagName: r.tagName, publishedAt: r.publishedAt }));
-}
-async function findComment(ref, marker) {
-  const data = await graphql(
-    `query($owner: String!, $repo: String!, $number: Int!) {
-      repository(owner: $owner, name: $repo) { issue(number: $number) { comments(last: 100) { nodes { id url body } } } }
-    }`,
-    { owner: ref.owner, repo: ref.repo, number: ref.number }
-  );
-  const c = (data.repository?.issue?.comments.nodes ?? []).find((n) => n.body.includes(marker));
-  return c ? { id: c.id, url: c.url } : void 0;
-}
-async function updateComment(id, body) {
-  const data = await graphql(
-    `mutation($id: ID!, $b: String!) { updateIssueComment(input: { id: $id, body: $b }) { issueComment { url } } }`,
-    { id, b: body }
-  );
-  return data.updateIssueComment.issueComment.url;
-}
-async function addCommentUrl(subjectId, body) {
-  const data = await graphql(
-    `mutation($s: ID!, $b: String!) { addComment(input: { subjectId: $s, body: $b }) { commentEdge { node { url } } } }`,
-    { s: subjectId, b: body }
-  );
-  return data.addComment.commentEdge.node.url;
 }
 
 // src/state.ts
@@ -8036,83 +8132,6 @@ function isAlive(pid) {
   }
 }
 
-// src/checkpoint.ts
-var ISSUE = String.raw`([^\s/#]+\/[^\s/#]+#\d+)`;
-var CHECKPOINT = new RegExp(String.raw`<!--\s*ai-session-flow:checkpoint\s+${ISSUE}\s*-->([\s\S]*?)<!--\s*\/ai-session-flow:checkpoint\s*-->`, "g");
-var BIND = new RegExp(String.raw`<!--\s*ai-session-flow:bind\s+${ISSUE}\s*-->`, "g");
-function parseMarkers(text) {
-  const out = { binds: [], checkpoints: [] };
-  if (!text) return out;
-  for (const m of text.matchAll(BIND)) out.binds.push(formatRef(parseIssueRef(m[1])));
-  for (const m of text.matchAll(CHECKPOINT)) {
-    const summary = m[2].trim();
-    if (summary) out.checkpoints.push({ key: formatRef(parseIssueRef(m[1])), summary });
-  }
-  return out;
-}
-function checkpointMarker(s) {
-  return `<!-- ai-session-flow:checkpoint-comment session=${sessionKey(s)} -->`;
-}
-function checkpointTemplate(key) {
-  return `<!-- ai-session-flow:checkpoint ${key} -->
-<where you are; what was tried and ruled out; what is next; open questions>
-<!-- /ai-session-flow:checkpoint -->`;
-}
-function gitOut(root, args) {
-  try {
-    return execFileSync2("git", args, { cwd: root, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], windowsHide: true }).trim();
-  } catch {
-    return void 0;
-  }
-}
-function pushBranch(root, branch) {
-  const upstream = gitOut(root, ["rev-parse", "--abbrev-ref", `${branch}@{upstream}`]);
-  if (upstream && gitOut(root, ["rev-list", "--count", `${upstream}..${branch}`]) === "0") return "pushed \u2713 (up to date)";
-  try {
-    execFileSync2("git", upstream ? ["push", "origin", branch] : ["push", "-u", "origin", branch], {
-      cwd: root,
-      stdio: ["ignore", "pipe", "pipe"],
-      windowsHide: true
-    });
-    return "pushed \u2713";
-  } catch (e) {
-    const msg = String(e?.stderr ?? e?.message ?? e).trim().split(/\r?\n/).pop();
-    return `\u26A0\uFE0F push failed: ${msg}`;
-  }
-}
-function branchFacts(config, key, root, machine) {
-  if (!root) return [];
-  const ref = parseIssueRef(key);
-  const git = gitInfo(root);
-  if (!git?.branch || git.owner !== ref.owner || git.repo !== ref.repo || issueFromBranch(git.branch, config.branchPattern) !== ref.number) return [];
-  const push = pushBranch(git.root, git.branch);
-  const head = gitOut(git.root, ["rev-parse", "--short", "HEAD"]);
-  const dirty = gitOut(git.root, ["status", "--porcelain"])?.split(/\r?\n/).filter(Boolean).map((l) => l.slice(3)) ?? [];
-  return [
-    `- Branch: \`${git.branch}\` at \`${head ?? "?"}\` \u2014 ${push}`,
-    dirty.length ? `- \u26A0\uFE0F Uncommitted on ${machine}: ${dirty.slice(0, 20).map((d) => `\`${d}\``).join(", ")}${dirty.length > 20 ? ` and ${dirty.length - 20} more` : ""}` : "- No uncommitted changes."
-  ];
-}
-async function publishCheckpoint(config, project, s, key, issue, summary, at) {
-  const ref = parseIssueRef(key);
-  const marker = checkpointMarker(s);
-  const stage2 = issue.max === "abandoned" ? config.stages.abandoned : config.stages[issue.max];
-  const active = issue.active.length ? ` (active: ${issue.active.map((a) => config.stages[a]).join(", ")})` : "";
-  const body = [
-    marker,
-    `\u{1F9ED} **Checkpoint** \u2014 stage **${stage2}**${active} \xB7 ${at}`,
-    "",
-    `- Session: \`${sessionKey(s)}\``,
-    ...branchFacts(config, key, issue.root, s.machine),
-    "",
-    summary.trim()
-  ].join("\n");
-  const existing = await findComment(ref, marker);
-  if (existing) return updateComment(existing.id, body);
-  const item = await getOrAddItem(project, ref, [config.fields.session]);
-  return addCommentUrl(item.issueId, body);
-}
-
 // src/flush.ts
 function sessionConfig(s) {
   return s.configPath ? parseConfig(readFileSync4(s.configPath, "utf8"), s.configPath) : loadConfig(s.cwd);
@@ -8154,7 +8173,7 @@ function planIssue(config, s, key, issue, remote, boardOptions, now) {
     plan.settled = true;
     if (holder !== me) {
       plan.set[f.session] = me;
-      if (issue.bind.comment) plan.comment = startComment(config, s, max, holder ? { key: holder, how: isStale(config, remote[f.heartbeat], now) ? "stale" : "forced" } : void 0);
+      plan.started = startEvent(config, s, max, holder ? { key: holder, how: isStale(config, remote[f.heartbeat], now) ? "stale" : "forced" } : void 0);
     }
   } else if (holder !== me) {
     plan.lost = holder ? `${key} is now held by session ${holder}. This session stopped writing to it.` : `${key} is no longer held by this session. This session stopped writing to it.`;
@@ -8185,17 +8204,11 @@ function planIssue(config, s, key, issue, remote, boardOptions, now) {
   if ((Object.keys(plan.set).length || beatDue) && remote[f.heartbeat] !== s.lastActivity) plan.set[f.heartbeat] = s.lastActivity;
   return plan;
 }
-function startComment(config, s, stage2, previous) {
-  const lines = [
-    "<!-- ai-session-flow:session-start -->",
-    `\u{1F916} **Session started** at stage **${config.stages[stage2]}**`,
-    "",
-    `- Session: \`${sessionKey(s)}\``,
-    `- Agent: ${s.agent} \xB7 Machine: ${s.machine}`
-  ];
-  if (s.agent === "claude-code") lines.push(`- Resume on that machine: \`claude --resume ${s.id}\``);
-  if (previous) lines.push(`- Took over from \`${previous.key}\` (${previous.how === "stale" ? "no activity, stale" : "forced takeover"}).`);
-  return lines.join("\n");
+function startEvent(config, s, stage2, previous) {
+  let text = `session \`${sessionKey(s)}\` started at ${config.stages[stage2]}`;
+  if (s.agent === "claude-code") text += ` (resume on ${s.machine}: \`claude --resume ${s.id}\`)`;
+  if (previous) text += ` \u2014 took over from \`${previous.key}\` (${previous.how === "stale" ? "no activity" : "forced"})`;
+  return text;
 }
 var projectCache = /* @__PURE__ */ new Map();
 async function flushOnce(id, now = () => /* @__PURE__ */ new Date()) {
@@ -8207,7 +8220,6 @@ async function flushOnce(id, now = () => /* @__PURE__ */ new Date()) {
   const project = await projectCache.get(cacheKey);
   const boardOptions = config.board ? project.fields.get(config.board.field)?.options : void 0;
   const writes = [];
-  const comments = [];
   const outcomes = /* @__PURE__ */ new Map();
   let retryAt;
   for (const [key, issue] of Object.entries(snapshot.issues)) {
@@ -8219,7 +8231,6 @@ async function flushOnce(id, now = () => /* @__PURE__ */ new Date()) {
     for (const [field, value] of Object.entries(plan.set)) {
       writes.push(value === null ? { itemId: item.itemId, field, clear: true } : project.fields.get(field)?.dataType === "SINGLE_SELECT" ? { itemId: item.itemId, field, option: value } : { itemId: item.itemId, field, text: value });
     }
-    if (plan.comment) comments.push({ issueId: item.issueId, body: plan.comment });
     if (plan.retryAt) retryAt = Math.min(retryAt ?? Infinity, plan.retryAt);
   }
   await writeFields(project, writes);
@@ -8228,20 +8239,32 @@ async function flushOnce(id, now = () => /* @__PURE__ */ new Date()) {
     const check = await getOrAddItem(project, parseIssueRef(key), [config.fields.session]);
     if (check.values[config.fields.session] !== sessionKey(snapshot)) {
       o.plan.lost = `${key} was bound by session ${check.values[config.fields.session]} at the same time. This session did not bind it.`;
-      o.plan.comment = void 0;
+      o.plan.started = void 0;
     }
-  }
-  for (const c of comments) {
-    const owner = [...outcomes.values()].find((o) => o.issueId === c.issueId);
-    if (owner && !owner.plan.lost) await addComment(c.issueId, c.body);
   }
   const published = /* @__PURE__ */ new Map();
   for (const [key, o] of outcomes) {
     const issue = snapshot.issues[key];
-    if (o.plan.lost || !issue.checkpoint) continue;
-    const view = o.plan.stages ? { ...issue, max: o.plan.stages.max, active: o.plan.stages.active } : issue;
-    await publishCheckpoint(config, project, snapshot, key, view, issue.checkpoint.summary, issue.checkpoint.at);
-    published.set(key, issue.checkpoint.at);
+    if (o.plan.lost) continue;
+    const turnOver = snapshot.attention !== "working" || !!issue.release;
+    const card = turnOver ? issue.card : void 0;
+    if (!card && !o.plan.started) continue;
+    const max = o.plan.stages?.max ?? issue.max;
+    const ref = parseIssueRef(key);
+    await publishCard(
+      ref,
+      {
+        stage: max === "abandoned" ? config.stages.abandoned : config.stages[max],
+        session: issue.release ? void 0 : sessionKey(snapshot),
+        branch: branchLine(config, ref, issue.root, snapshot.machine),
+        request: card?.request,
+        report: card?.report,
+        events: [...o.plan.started ? [o.plan.started] : [], ...card?.events ?? []],
+        at: now().toISOString()
+      },
+      { notify: card?.notify }
+    );
+    if (card) published.set(key, card.at);
   }
   const lost = [];
   updateSession(id, (s) => {
@@ -8271,7 +8294,7 @@ async function flushOnce(id, now = () => /* @__PURE__ */ new Date()) {
         issue.bind = void 0;
         issue.release = void 0;
       }
-      if (issue.checkpoint && published.get(key) === issue.checkpoint.at) issue.checkpoint = void 0;
+      if (issue.card && published.get(key) === issue.card.at) issue.card = void 0;
     }
     if (!retryAt) s.attentionImmediate = false;
     s.flushedVersion = Math.max(s.flushedVersion, snapshot.version);
@@ -8382,7 +8405,7 @@ function requestBind(s, key, opts, now) {
     issueId: current?.issueId
   };
   s.focus ??= key;
-  touch(s, now);
+  queueCard(s, key, {}, now);
 }
 function applyStage(s, key, stage2, now, end = false) {
   const issue = s.issues[key];
@@ -8397,6 +8420,7 @@ function requestRelease(s, key, now) {
   const issue = s.issues[key];
   if (!usable(issue)) throw new Error(`${key} is not held by this session.`);
   issue.release = true;
+  queueCard(s, key, { events: [`session \`${s.agent}:${s.machine}:${s.id}\` abandoned the issue`] }, now);
   issue.max = "abandoned";
   issue.active = [];
   if (s.focus === key) s.focus = void 0;
@@ -8437,16 +8461,24 @@ function applyEffect(s, config, effect, git, now) {
   const stage2 = stageForEffect(issue, effect);
   if (!stage2) return key;
   const before = `${issue.max}|${issue.active.join(",")}`;
+  const from = issue.max;
   const progress = enterStage({ max: issue.max, active: issue.active }, stage2);
   issue.max = progress.max;
   issue.active = progress.active;
   if (`${issue.max}|${issue.active.join(",")}` !== before) touch(s, now);
+  if (from !== issue.max && !issue.bind) queueCard(s, key, { events: [`${config.stages[from]} \u2192 ${config.stages[issue.max]}`] }, now);
   return key;
 }
-function requestCheckpoint(s, key, summary, now) {
+function queueCard(s, key, u, now) {
   const issue = s.issues[key];
-  if (!usable(issue)) return false;
-  issue.checkpoint = { summary, at: now.toISOString() };
+  if (!issue || issue.lost) return false;
+  const card = issue.card ?? { events: [], at: now.toISOString() };
+  card.events.push(...u.events ?? []);
+  if (u.request !== void 0) card.request = u.request;
+  if (u.report !== void 0) card.report = u.report;
+  if (u.notify) card.notify = true;
+  card.at = now.toISOString();
+  issue.card = card;
   touch(s, now);
   return true;
 }
@@ -8544,7 +8576,7 @@ async function checkpoint(id, issueText, summary, cwd = process.cwd()) {
     key = resolveIssue(s, issueText, cwd);
     const git = gitInfo(cwd);
     if (git) s.issues[key].root = git.root;
-    if (!requestCheckpoint(s, key, summary, now)) throw new Error(`${key} is not held by this session.`);
+    if (!usable(s.issues[key]) || !queueCard(s, key, { report: summary, events: ["checkpoint written by hand"] }, now)) throw new Error(`${key} is not held by this session.`);
   });
   await flushAndCheck(id, key);
   return key;
@@ -8614,7 +8646,7 @@ async function sync(config, opts = {}) {
   const boardOptions = config.board ? project.fields.get(config.board.field)?.options : void 0;
   const report = { toValidation: [], waiting: [], stopped: [] };
   const writes = [];
-  const comments = [];
+  const cards = [];
   let releases;
   if (config.validation.ready === "release-after-merge" && items.some((i) => i.values[f.stage] === config.stages.review)) {
     releases = await latestReleases(config.validation.release.repo);
@@ -8634,13 +8666,7 @@ async function sync(config, opts = {}) {
           const column = forwardColumn(boardOptions, v[config.board.field], target);
           if (column) writes.push({ itemId: item.itemId, field: config.board.field, option: column });
         }
-        comments.push({
-          issueId: item.issueId,
-          body: `<!-- ai-session-flow:ready-to-validate -->
-\u2705 **Ready to validate** \u2014 ${r.reason}.
-
-Start a validation session on this issue (see the validation script comment).`
-        });
+        cards.push({ ref: item, reason: r.reason });
         report.toValidation.push({ issue: key, reason: r.reason });
         moveLocalSessions(key, "validation");
         continue;
@@ -8670,7 +8696,9 @@ Start a validation session on this issue (see the validation script comment).`
     }
   }
   await writeFields(project, writes);
-  for (const c of comments) await addComment(c.issueId, c.body);
+  for (const c of cards) {
+    await publishCard(c.ref, { stage: config.stages.validation, events: [`\u2705 ready to validate \u2014 ${c.reason}`], at: now.toISOString() }, { notify: true });
+  }
   return report;
 }
 function moveLocalSessions(key, stage2) {
@@ -8793,6 +8821,7 @@ function applyEvent(s, config, input, now) {
       return;
     case "UserPromptSubmit":
       setAttention(s, "working", now);
+      s.lastPrompt = oneLine(input.prompt) ?? s.lastPrompt;
       return;
     case "PermissionRequest":
       setAttention(s, "waiting", now);
@@ -8804,10 +8833,10 @@ function applyEvent(s, config, input, now) {
       return;
     case "Stop": {
       setAttention(s, "waiting", now);
-      const markers = parseMarkers(input.last_assistant_message);
-      for (const key of markers.binds) requestBind(s, key, { force: false, comment: true }, now);
-      for (const c of markers.checkpoints) {
-        if (!requestCheckpoint(s, c.key, c.summary, now)) s.notices.push(`the checkpoint for ${c.key} was not published: this session does not hold that issue.`);
+      for (const key of parseBindMarkers(input.last_assistant_message)) requestBind(s, key, { force: false, comment: true }, now);
+      const report = summarize(input.last_assistant_message);
+      for (const [key, issue] of Object.entries(s.issues)) {
+        if (issue.card && !issue.lost) queueCard(s, key, { request: s.lastPrompt, report }, now);
       }
       return;
     }
@@ -8819,15 +8848,7 @@ function applyEvent(s, config, input, now) {
       const shellCwd = input.cwd ?? s.cwd;
       for (const effect of classifyTool(input.tool_name ?? "", input.tool_input, compilePatterns(config.classify))) {
         const where = effect.kind === "edit" ? effect.path || shellCwd : effect.cwd ?? shellCwd;
-        const before = Object.fromEntries(Object.entries(s.issues).map(([k, i]) => [k, i.max]));
-        const key = applyEffect(s, config, effect, gitInfo(where), now);
-        const issue = key ? s.issues[key] : void 0;
-        if (key && issue && before[key] !== void 0 && before[key] !== issue.max) {
-          s.notices.push(
-            `the stage of ${key} is now ${config.stages[issue.max]}. At the end of your final message of this turn, add this checkpoint block (a few lines; the plugin publishes it on the issue and pushes the branch, no command needed):
-${checkpointTemplate(key)}`
-          );
-        }
+        applyEffect(s, config, effect, gitInfo(where), now);
       }
       return;
     }
@@ -8857,7 +8878,7 @@ function sessionStartContext(s, config, script) {
     "Stages and attention are updated automatically from your tool calls. Working on a branch named after an issue (e.g. 42-slug) binds that issue.",
     "To bind an issue explicitly (ask the person if it is unclear which one), write this line anywhere in your reply: <!-- ai-session-flow:bind owner/repo#N -->",
     `Stages the hooks cannot see are set explicitly, e.g. when validation is finished: ${cli} stage done --session ${s.id}`,
-    "When the stage changes you will be asked to end your reply with a short checkpoint block; the plugin publishes it on the issue (so another session or machine can continue) and pushes the branch.",
+    "When the stage advances, the plugin updates a single status card on the issue (stage, branch, the last request and your last reply) and pushes the issue branch, so another session or machine can continue. Nothing to do on your side: end your turns with a clear summary of where you are and what is next.",
     `Other commands: focus <issue>, abandon [<issue>], sync, status (always pass --session ${s.id}).`
   ];
   return lines.join("\n");
@@ -8949,7 +8970,7 @@ async function init(config, dryRun = false) {
 }
 
 // src/version.ts
-var VERSION = "0.3.1";
+var VERSION = "0.3.2";
 
 // src/cli.ts
 var HELP = `ai-session-flow ${VERSION} \u2014 track AI coding sessions on a GitHub Project board

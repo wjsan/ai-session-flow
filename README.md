@@ -72,7 +72,7 @@ The plugin brings its own copy of the CLI (Node.js 20+ is still required). It ac
 | `gh pr create` | Stage review. |
 | Work on a branch named `<issue>-slug` | Binds that issue (repositories of the Project owner, or `repos` in the config). |
 
-At each stage change Claude is asked to end its reply with a short **checkpoint** block (where it is, what was tried, what is next). The plugin publishes it as the session's checkpoint comment on the issue and pushes the issue branch, so another session or machine can continue. Claude runs no command for this, so nothing needs approval, and you read the summary in the chat. Binding an issue by hand works the same way: a `<!-- ai-session-flow:bind owner/repo#N -->` line in the reply.
+Each issue gets **one status card** comment, kept current by the plugin: stage, session, branch (pushed by the plugin; nothing is committed), the last request and the agent's last reply, and a short history. It is updated when the stage advances or a session takes the issue, edited in place while it is the last comment, and posted again at the bottom (the old one minimized as outdated) when people commented after it or when the issue is ready to validate, so it never piles up. The agent writes nothing extra: no chat noise, no extra tokens. Note that the card quotes your last request and the agent's last reply on the issue. To bind an issue by hand, the agent writes a `<!-- ai-session-flow:bind owner/repo#N -->` line in its reply.
 
 At session start the plugin also runs **sync** (at most every 5 minutes): work merged into the validation branch moves from review to validation — after the release, with `ready: release-after-merge` — and sessions that died become ⚪. Run `ai-session-flow sync` to do it by hand.
 

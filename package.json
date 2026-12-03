@@ -1,6 +1,6 @@
 {
   "name": "ai-session-flow",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "description": "Track the status of every AI coding session on your GitHub Project board",
   "license": "MIT",
   "type": "module",

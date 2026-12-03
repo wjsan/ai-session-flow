@@ -44,7 +44,8 @@ export function requestBind(s: SessionState, key: string, opts: { force: boolean
     issueId: current?.issueId,
   };
   s.focus ??= key;
-  touch(s, now);
+  // the card gets this turn's request and report when it ends
+  queueCard(s, key, {}, now);
 }
 
 export function applyStage(s: SessionState, key: string, stage: ProgressStage, now: Date, end = false): void {
@@ -61,6 +62,7 @@ export function requestRelease(s: SessionState, key: string, now: Date): void {
   const issue = s.issues[key];
   if (!usable(issue)) throw new Error(`${key} is not held by this session.`);
   issue.release = true;
+  queueCard(s, key, { events: [`session \`${s.agent}:${s.machine}:${s.id}\` abandoned the issue`] }, now);
   issue.max = "abandoned";
   issue.active = [];
   if (s.focus === key) s.focus = undefined;
@@ -112,18 +114,32 @@ export function applyEffect(s: SessionState, config: Config, effect: ToolEffect,
   const stage = stageForEffect(issue, effect);
   if (!stage) return key;
   const before = `${issue.max}|${issue.active.join(",")}`;
+  const from = issue.max;
   const progress = enterStage({ max: issue.max as ProgressStage, active: issue.active }, stage);
   issue.max = progress.max;
   issue.active = progress.active;
   if (`${issue.max}|${issue.active.join(",")}` !== before) touch(s, now);
+  // the shown stage advanced: the card tells it at the end of the turn
+  if (from !== issue.max && !issue.bind) queueCard(s, key, { events: [`${config.stages[from]} → ${config.stages[issue.max]}`] }, now);
   return key;
 }
 
-/** Queues the agent's checkpoint summary for the flusher. Returns false if the session cannot write to the issue. */
-export function requestCheckpoint(s: SessionState, key: string, summary: string, now: Date): boolean {
+/** Queues a card update for the flusher. Returns false if the session cannot write to the issue. */
+export function queueCard(
+  s: SessionState,
+  key: string,
+  u: { events?: string[]; request?: string; report?: string; notify?: boolean },
+  now: Date,
+): boolean {
   const issue = s.issues[key];
-  if (!usable(issue)) return false;
-  issue.checkpoint = { summary, at: now.toISOString() };
+  if (!issue || issue.lost) return false;
+  const card = issue.card ?? { events: [], at: now.toISOString() };
+  card.events.push(...(u.events ?? []));
+  if (u.request !== undefined) card.request = u.request;
+  if (u.report !== undefined) card.report = u.report;
+  if (u.notify) card.notify = true;
+  card.at = now.toISOString();
+  issue.card = card;
   touch(s, now);
   return true;
 }

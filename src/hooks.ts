@@ -9,8 +9,8 @@ import { findAgentPid, listProcesses } from "./agent-process.js";
 import { flushLoop, flushOnce } from "./flush.js";
 import { syncIfDue } from "./sync.js";
 import { gitInfo } from "./git.js";
-import { applyEffect, requestBind, requestCheckpoint, setAttention, touch, usable } from "./local.js";
-import { checkpointTemplate, parseMarkers } from "./checkpoint.js";
+import { applyEffect, queueCard, requestBind, setAttention, touch, usable } from "./local.js";
+import { oneLine, parseBindMarkers, summarize } from "./card.js";
 import { loadSession, newSession, updateSession, type SessionState } from "./state.js";
 import { readFileSync } from "node:fs";
 
@@ -24,6 +24,7 @@ export interface HookInput {
   notification_type?: string;
   reason?: string;
   last_assistant_message?: string;
+  prompt?: string;
 }
 
 export interface HookOutput {
@@ -79,6 +80,7 @@ function applyEvent(s: SessionState, config: Config, input: HookInput, now: Date
       return;
     case "UserPromptSubmit":
       setAttention(s, "working", now);
+      s.lastPrompt = oneLine(input.prompt) ?? s.lastPrompt;
       return;
     case "PermissionRequest":
       setAttention(s, "waiting", now);
@@ -90,11 +92,12 @@ function applyEvent(s: SessionState, config: Config, input: HookInput, now: Date
       return;
     case "Stop": {
       setAttention(s, "waiting", now);
-      // binds and checkpoints the agent wrote in its reply (no tool call, nothing to approve)
-      const markers = parseMarkers(input.last_assistant_message);
-      for (const key of markers.binds) requestBind(s, key, { force: false, comment: true }, now);
-      for (const c of markers.checkpoints) {
-        if (!requestCheckpoint(s, c.key, c.summary, now)) s.notices.push(`the checkpoint for ${c.key} was not published: this session does not hold that issue.`);
+      // an explicit bind written in the reply (no tool call, nothing to approve)
+      for (const key of parseBindMarkers(input.last_assistant_message)) requestBind(s, key, { force: false, comment: true }, now);
+      // the turn is over: the card of every issue whose stage advanced gets the request and the reply
+      const report = summarize(input.last_assistant_message);
+      for (const [key, issue] of Object.entries(s.issues)) {
+        if (issue.card && !issue.lost) queueCard(s, key, { request: s.lastPrompt, report }, now);
       }
       return;
     }
@@ -106,17 +109,7 @@ function applyEvent(s: SessionState, config: Config, input: HookInput, now: Date
       const shellCwd = input.cwd ?? s.cwd;
       for (const effect of classifyTool(input.tool_name ?? "", input.tool_input, compilePatterns(config.classify))) {
         const where = effect.kind === "edit" ? effect.path || shellCwd : (effect.cwd ?? shellCwd);
-        const before = Object.fromEntries(Object.entries(s.issues).map(([k, i]) => [k, i.max]));
-        const key = applyEffect(s, config, effect, gitInfo(where), now);
-        const issue = key ? s.issues[key] : undefined;
-        if (key && issue && before[key] !== undefined && before[key] !== issue.max) {
-          // the person (or another agent) may continue elsewhere: keep the checkpoint current (spec §8)
-          s.notices.push(
-            `the stage of ${key} is now ${config.stages[issue.max]}. At the end of your final message of this turn, add this checkpoint block ` +
-              `(a few lines; the plugin publishes it on the issue and pushes the branch, no command needed):
-${checkpointTemplate(key)}`,
-          );
-        }
+        applyEffect(s, config, effect, gitInfo(where), now);
       }
       return;
     }
@@ -152,7 +145,7 @@ function sessionStartContext(s: SessionState, config: Config, script: string): s
     "Stages and attention are updated automatically from your tool calls. Working on a branch named after an issue (e.g. 42-slug) binds that issue.",
     "To bind an issue explicitly (ask the person if it is unclear which one), write this line anywhere in your reply: <!-- ai-session-flow:bind owner/repo#N -->",
     `Stages the hooks cannot see are set explicitly, e.g. when validation is finished: ${cli} stage done --session ${s.id}`,
-    "When the stage changes you will be asked to end your reply with a short checkpoint block; the plugin publishes it on the issue (so another session or machine can continue) and pushes the branch.",
+    "When the stage advances, the plugin updates a single status card on the issue (stage, branch, the last request and your last reply) and pushes the issue branch, so another session or machine can continue. Nothing to do on your side: end your turns with a clear summary of where you are and what is next.",
     `Other commands: focus <issue>, abandon [<issue>], sync, status (always pass --session ${s.id}).`,
   ];
   return lines.join("\n");

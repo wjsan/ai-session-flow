@@ -61,20 +61,34 @@ test("leadingCd reads the folder a command starts in", () => {
   assert.equal(leadingCd("npm test"), undefined);
 });
 
-test("parseMarkers reads binds and checkpoint blocks from a reply", async () => {
-  const { parseMarkers, checkpointTemplate } = await import("../src/checkpoint.js");
-  const reply = [
-    "Done. Opened the PR.",
-    "<!-- ai-session-flow:bind acme/svc#12 -->",
-    "<!-- ai-session-flow:checkpoint acme/svc#12 -->",
-    "Where: PR open. Tried: X, ruled out Y. Next: review.",
-    "<!-- /ai-session-flow:checkpoint -->",
-    "<!-- ai-session-flow:checkpoint acme/app#3 -->   <!-- /ai-session-flow:checkpoint -->",
-  ].join("\n");
-  const m = parseMarkers(reply);
-  assert.deepEqual(m.binds, ["acme/svc#12"]);
-  assert.deepEqual(m.checkpoints, [{ key: "acme/svc#12", summary: "Where: PR open. Tried: X, ruled out Y. Next: review." }]);
-  assert.deepEqual(parseMarkers(undefined), { binds: [], checkpoints: [] });
-  // the template the agent is given is itself parseable once filled
-  assert.equal(parseMarkers(checkpointTemplate("a/b#1").replace(/<where[^>]*>/, "ok")).checkpoints[0].summary, "ok");
+test("bind markers are read from a reply", async () => {
+  const { parseBindMarkers } = await import("../src/card.js");
+  assert.deepEqual(parseBindMarkers("ok\n<!-- ai-session-flow:bind acme/svc#12 -->\n"), ["acme/svc#12"]);
+  assert.deepEqual(parseBindMarkers(undefined), []);
+});
+
+test("the card merges updates, keeps its data hidden and caps the history", async () => {
+  const { mergeCard, readCardData, renderCard } = await import("../src/card.js");
+  let d = mergeCard(undefined, { stage: "Implementation", session: "a:m:1", events: ["session started"], at: "2026-12-03T10:00:00Z" });
+  d = mergeCard(d, { stage: "Testing", report: "Ran the tests --> all green", events: ["Implementation → Testing"], at: "2026-12-03T10:05:00Z" });
+  assert.equal(d.session, "a:m:1"); // kept when not given
+  assert.equal(d.history.length, 2);
+  const body = renderCard(d, "2026-12-03T10:05:00Z");
+  assert.match(body, /\*\*Testing\*\*/);
+  assert.match(body, /> Ran the tests --> all green/);
+  assert.deepEqual(readCardData(body), JSON.parse(JSON.stringify(d))); // round trip, even with "-->" in the text
+  for (let i = 0; i < 30; i++) d = mergeCard(d, { events: [`e${i}`], at: "2026-12-03T11:00:00Z" });
+  assert.equal(d.history.length, 15);
+  assert.equal(d.history.at(-1)?.text, "e29");
+});
+
+test("summarize keeps the first paragraphs of a reply", async () => {
+  const { summarize, oneLine } = await import("../src/card.js");
+  assert.equal(summarize(undefined), undefined);
+  assert.equal(summarize("Done.\n<!-- x -->"), "Done.");
+  assert.equal(summarize("a\n```\ncode\n```\nb"), "a\n[code]\nb");
+  const long = "First paragraph. ".repeat(30) + "\n\n" + "Second. ".repeat(100);
+  const s = summarize(long, 700)!;
+  assert.ok(s.length <= 702 && s.endsWith(" …"));
+  assert.equal(oneLine("  a\n  b  "), "a b");
 });

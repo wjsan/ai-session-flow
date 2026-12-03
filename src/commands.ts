@@ -3,7 +3,7 @@ import { findConfigPath } from "./config.js";
 import { flushOnce } from "./flush.js";
 import { gitInfo } from "./git.js";
 import { formatRef, issueFromBranch, parseIssueRef } from "./issue-ref.js";
-import { applyStage, requestBind, requestCheckpoint, requestRelease, setAttention, usable } from "./local.js";
+import { applyStage, requestBind, queueCard, requestRelease, setAttention, usable } from "./local.js";
 import type { Attention, ProgressStage } from "./stages.js";
 import { newSession, saveSession, updateSession, type SessionState } from "./state.js";
 import { sessionConfig } from "./flush.js";
@@ -116,7 +116,7 @@ export async function checkpoint(id: string, issueText: string | undefined, summ
     key = resolveIssue(s, issueText, cwd);
     const git = gitInfo(cwd);
     if (git) s.issues[key].root = git.root;
-    if (!requestCheckpoint(s, key, summary, now)) throw new Error(`${key} is not held by this session.`);
+    if (!usable(s.issues[key]) || !queueCard(s, key, { report: summary, events: ["checkpoint written by hand"] }, now)) throw new Error(`${key} is not held by this session.`);
   });
   await flushAndCheck(id, key);
   return key;

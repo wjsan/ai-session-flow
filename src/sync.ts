@@ -11,7 +11,7 @@ import type { Config } from "./config.js";
 import { fieldNames, isStale } from "./flush.js";
 import { formatRef } from "./issue-ref.js";
 import {
-  addComment,
+
   forwardColumn,
   getProject,
   issuePullRequests,
@@ -22,6 +22,7 @@ import {
   type PullRequestInfo,
   type ReleaseInfo,
 } from "./project.js";
+import { publishCard } from "./card.js";
 import { listSessions, sessionKey, stateDir, updateSession } from "./state.js";
 
 export interface Readiness {
@@ -63,7 +64,7 @@ export async function sync(config: Config, opts: { now?: Date; processes?: Proce
   const boardOptions = config.board ? project.fields.get(config.board.field)?.options : undefined;
   const report: SyncReport = { toValidation: [], waiting: [], stopped: [] };
   const writes: FieldWrite[] = [];
-  const comments: { issueId: string; body: string }[] = [];
+  const cards: { ref: { owner: string; repo: string; number: number }; reason: string }[] = [];
 
   let releases: ReleaseInfo[] | undefined;
   if (config.validation.ready === "release-after-merge" && items.some((i) => i.values[f.stage] === config.stages.review)) {
@@ -88,10 +89,7 @@ export async function sync(config: Config, opts: { now?: Date; processes?: Proce
           const column = forwardColumn(boardOptions, v[config.board.field], target);
           if (column) writes.push({ itemId: item.itemId, field: config.board.field, option: column });
         }
-        comments.push({
-          issueId: item.issueId,
-          body: `<!-- ai-session-flow:ready-to-validate -->\n✅ **Ready to validate** — ${r.reason}.\n\nStart a validation session on this issue (see the validation script comment).`,
-        });
+        cards.push({ ref: item, reason: r.reason });
         report.toValidation.push({ issue: key, reason: r.reason });
         moveLocalSessions(key, "validation");
         continue;
@@ -125,7 +123,10 @@ export async function sync(config: Config, opts: { now?: Date; processes?: Proce
   }
 
   await writeFields(project, writes);
-  for (const c of comments) await addComment(c.issueId, c.body);
+  // the card is posted again (a notification): someone has to start the validation
+  for (const c of cards) {
+    await publishCard(c.ref, { stage: config.stages.validation, events: [`✅ ready to validate — ${c.reason}`], at: now.toISOString() }, { notify: true });
+  }
   return report;
 }
 

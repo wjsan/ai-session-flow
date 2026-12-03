@@ -69,11 +69,8 @@ Labels remain an optional backend for repos without a Project (stage only; atten
 
 **Issue comments** carry the history, written only at meaningful moments, never per tool call:
 
-- session started (agent, machine, how to resume it), and the previous session if this is a handoff;
-- the session checkpoint: one comment per session, rewritten at each stage change (§8);
-- stage entered: review (PR link);
+- the session card: one comment per issue with the stage, the session (and how to resume it), handoffs, the last request and report, and a short history (§8);
 - the validation script: one comment, drafted at planning, detailed at review, filled at validation until it becomes the report ([validation.md](validation.md));
-- session abandoned or taken over.
 
 ### 5.1 Your board's own columns
 
@@ -134,8 +131,8 @@ What reconciliation shows as ⚪ stopped:
 
 A session lives on one machine. Its conversation and any work not pushed stay there. The status does not: it is on GitHub. To let another machine (or another agent) continue:
 
-- **Checkpoint comment.** At each stage change the session rewrites its checkpoint comment on the issue: where it is, what was tried and ruled out, what is next, and open questions. A session that takes over reads it first. It replaces most of the lost conversation. The summary is written by the agent at the end of its reply, between `<!-- ai-session-flow:checkpoint owner/repo#N -->` markers, when the hooks remind it at a stage change; the end-of-turn hook picks it up and the background process publishes it with the stage, the branch, the commit and the uncommitted files. No tool call is involved, so no permission layer can block it (a command that posts and pushes was blocked by Claude Code's auto mode in the first real test).
-- **Automatic push.** At each checkpoint the session commits nothing on its own, but pushes the issue branch, so its commits never stay only on one machine. Uncommitted changes still stay local; the checkpoint lists them (files changed) so the next session knows something may be left behind.
+- **Session card.** Each issue has one status card comment (stage, session, branch and push, uncommitted files, the last request and the agent's last reply, a short history). It is rewritten when the stage advances, when a session takes the issue and when it becomes ready to validate; edited in place while it is the last comment, otherwise posted again at the bottom with the previous one minimized as outdated. A session that takes over reads it first. It is built from git and the agent's last reply: the agent writes nothing extra, so there is no chat noise, no extra tokens and nothing for a permission layer to block (a command that posted and pushed was blocked by Claude Code's auto mode in the first real test).
+- **Automatic push.** At each card update the session commits nothing on its own, but pushes the issue branch, so its commits never stay only on one machine. Uncommitted changes still stay local; the checkpoint lists them (files changed) so the next session knows something may be left behind.
 - **Taking over from another machine:**
   - previous session stale (§7): the new session takes the issue, marks the previous one as abandoned and links to it;
   - previous session still live: only after the person explicitly confirms a forced takeover. The previous session finds out at its next write (§6) and stops.
