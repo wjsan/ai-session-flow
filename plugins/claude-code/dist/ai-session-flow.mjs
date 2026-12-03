@@ -8901,7 +8901,15 @@ function takeNotices(id) {
     s.notices = [];
     return s;
   });
-  return notices.length ? notices.map((n) => `ai-session-flow: ${n}`).join("\n") : "";
+  return formatNotices(notices);
+}
+var MAX_NOTICES = 3;
+var MAX_NOTICE_CHARS = 350;
+function formatNotices(notices) {
+  if (!notices.length) return "";
+  const shown = notices.slice(-MAX_NOTICES).map((n) => `ai-session-flow: ${n.length > MAX_NOTICE_CHARS ? n.slice(0, MAX_NOTICE_CHARS - 1) + "\u2026" : n}`);
+  if (notices.length > MAX_NOTICES) shown.unshift(`ai-session-flow: ${notices.length - MAX_NOTICES} older notice(s) omitted.`);
+  return shown.join("\n");
 }
 function cliCommand(script) {
   return `node "${script.replace(/\\/g, "/")}"`;
@@ -8909,14 +8917,13 @@ function cliCommand(script) {
 function sessionStartContext(s, config, script) {
   const cli = cliCommand(script);
   const bound = Object.entries(s.issues).filter(([, i]) => usable(i));
+  const listed = bound.slice(0, 5).map(([k, i]) => `${k} (${i.max})`).join(", ") + (bound.length > 5 ? ` and ${bound.length - 5} more` : "");
   const lines = [
     `ai-session-flow tracks this session on the GitHub Project ${config.project.owner}/${config.project.number} (session id ${s.id}).`,
-    bound.length ? `Bound issues: ${bound.map(([k, i]) => `${k} (${i.max})`).join(", ")}. Focus: ${s.focus ?? "none"}.` : "No issue is bound yet. Every session must be bound to at least one issue.",
-    "Stages and attention are updated automatically from your tool calls. An issue is bound when you switch to or work on a branch named after it (e.g. 42-slug), or when the person names it in a prompt (#N, owner/repo#N or its URL) while none is bound.",
-    "If it is unclear which issue the work is for, ask the person. Never write tracking markers or tracking notes in your replies.",
-    `Stages the hooks cannot see are set explicitly, e.g. when validation is finished: ${cli} stage done --session ${s.id}`,
-    "When the stage advances, the plugin updates a single status card on the issue (stage, branch, the last request and your last reply) and pushes the issue branch, so another session or machine can continue. Nothing to do on your side: end your turns with a clear summary of where you are and what is next.",
-    `Other commands: focus <issue>, abandon [<issue>], sync, status (always pass --session ${s.id}).`
+    bound.length ? `Bound issues: ${listed}. Focus: ${s.focus ?? "none"}.` : "No issue is bound yet; every session must be bound to one.",
+    "Stages, attention and the issue's status card are updated automatically from your tool calls. An issue is bound when you switch to or work on a branch named after it (e.g. 42-slug), or when the person names it (#N, owner/repo#N, URL) while none is bound.",
+    "If it is unclear which issue the work is for, ask the person. Never write tracking notes in your replies.",
+    `When validation is finished: ${cli} stage done --session ${s.id}. Other commands: focus, abandon, sync, status.`
   ];
   return lines.join("\n");
 }
@@ -9007,7 +9014,7 @@ async function init(config, dryRun = false) {
 }
 
 // src/version.ts
-var VERSION = "0.4.0";
+var VERSION = "0.4.1";
 
 // src/cli.ts
 var HELP = `ai-session-flow ${VERSION} \u2014 track AI coding sessions on a GitHub Project board

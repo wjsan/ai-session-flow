@@ -132,7 +132,22 @@ function takeNotices(id: string): string {
     s.notices = [];
     return s;
   });
-  return notices.length ? notices.map((n) => `ai-session-flow: ${n}`).join("\n") : "";
+  return formatNotices(notices);
+}
+
+/**
+ * Token budget (everything a hook gives the model costs tokens in every later request):
+ * the session start context and the notices are capped, and a unit test holds them to it.
+ */
+export const CONTEXT_BUDGET = { sessionStart: 1500, notices: 1200 } as const;
+const MAX_NOTICES = 3;
+const MAX_NOTICE_CHARS = 350;
+
+export function formatNotices(notices: string[]): string {
+  if (!notices.length) return "";
+  const shown = notices.slice(-MAX_NOTICES).map((n) => `ai-session-flow: ${n.length > MAX_NOTICE_CHARS ? n.slice(0, MAX_NOTICE_CHARS - 1) + "…" : n}`);
+  if (notices.length > MAX_NOTICES) shown.unshift(`ai-session-flow: ${notices.length - MAX_NOTICES} older notice(s) omitted.`);
+  return shown.join("\n");
 }
 
 /** The command the agent runs to call the CLI, with forward slashes so it works in any shell. */
@@ -140,19 +155,17 @@ export function cliCommand(script: string): string {
   return `node "${script.replace(/\\/g, "/")}"`;
 }
 
-function sessionStartContext(s: SessionState, config: Config, script: string): string {
+export function sessionStartContext(s: SessionState, config: Config, script: string): string {
   const cli = cliCommand(script);
   const bound = Object.entries(s.issues).filter(([, i]) => usable(i));
+  const listed = bound.slice(0, 5).map(([k, i]) => `${k} (${i.max})`).join(", ") + (bound.length > 5 ? ` and ${bound.length - 5} more` : "");
+  // Facts only, nothing that changes how the agent works or writes (no extra tokens per turn).
   const lines = [
     `ai-session-flow tracks this session on the GitHub Project ${config.project.owner}/${config.project.number} (session id ${s.id}).`,
-    bound.length
-      ? `Bound issues: ${bound.map(([k, i]) => `${k} (${i.max})`).join(", ")}. Focus: ${s.focus ?? "none"}.`
-      : "No issue is bound yet. Every session must be bound to at least one issue.",
-    "Stages and attention are updated automatically from your tool calls. An issue is bound when you switch to or work on a branch named after it (e.g. 42-slug), or when the person names it in a prompt (#N, owner/repo#N or its URL) while none is bound.",
-    "If it is unclear which issue the work is for, ask the person. Never write tracking markers or tracking notes in your replies.",
-    `Stages the hooks cannot see are set explicitly, e.g. when validation is finished: ${cli} stage done --session ${s.id}`,
-    "When the stage advances, the plugin updates a single status card on the issue (stage, branch, the last request and your last reply) and pushes the issue branch, so another session or machine can continue. Nothing to do on your side: end your turns with a clear summary of where you are and what is next.",
-    `Other commands: focus <issue>, abandon [<issue>], sync, status (always pass --session ${s.id}).`,
+    bound.length ? `Bound issues: ${listed}. Focus: ${s.focus ?? "none"}.` : "No issue is bound yet; every session must be bound to one.",
+    "Stages, attention and the issue's status card are updated automatically from your tool calls. An issue is bound when you switch to or work on a branch named after it (e.g. 42-slug), or when the person names it (#N, owner/repo#N, URL) while none is bound.",
+    "If it is unclear which issue the work is for, ask the person. Never write tracking notes in your replies.",
+    `When validation is finished: ${cli} stage done --session ${s.id}. Other commands: focus, abandon, sync, status.`,
   ];
   return lines.join("\n");
 }
