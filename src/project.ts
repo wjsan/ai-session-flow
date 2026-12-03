@@ -192,3 +192,166 @@ export function forwardColumn(options: { name: string }[], current: string | und
   const currentIndex = options.findIndex((o) => o.name === current);
   return targetIndex > currentIndex ? target : undefined;
 }
+
+export interface BoardItem {
+  itemId: string;
+  issueId: string;
+  owner: string;
+  repo: string;
+  number: number;
+  values: FieldValues;
+}
+
+/** Every issue on the Project with the given field values (pull requests and drafts are skipped). */
+export async function listProjectItems(project: ProjectInfo, fieldNames: string[]): Promise<BoardItem[]> {
+  const aliases = fieldNames
+    .map(
+      (name, i) => `f${i}: fieldValueByName(name: ${JSON.stringify(name)}) {
+        ... on ProjectV2ItemFieldSingleSelectValue { name }
+        ... on ProjectV2ItemFieldTextValue { text }
+      }`,
+    )
+    .join("\n");
+  const items: BoardItem[] = [];
+  let after: string | null = null;
+  for (;;) {
+    const data: any = await graphql(
+      `query($id: ID!, $after: String) {
+        node(id: $id) {
+          ... on ProjectV2 {
+            items(first: 100, after: $after) {
+              pageInfo { hasNextPage endCursor }
+              nodes {
+                id
+                content { ... on Issue { id number repository { name owner { login } } } }
+                ${aliases}
+              }
+            }
+          }
+        }
+      }`,
+      { id: project.id, after },
+    );
+    const page = data.node.items;
+    for (const n of page.nodes) {
+      if (!n.content?.number) continue;
+      const values: FieldValues = {};
+      fieldNames.forEach((name, i) => {
+        const v = n[`f${i}`];
+        values[name] = v?.name ?? v?.text ?? undefined;
+      });
+      items.push({
+        itemId: n.id,
+        issueId: n.content.id,
+        owner: n.content.repository.owner.login,
+        repo: n.content.repository.name,
+        number: n.content.number,
+        values,
+      });
+    }
+    if (!page.pageInfo.hasNextPage) return items;
+    after = page.pageInfo.endCursor;
+  }
+}
+
+export interface PullRequestInfo {
+  repo: string;
+  number: number;
+  state: "OPEN" | "CLOSED" | "MERGED";
+  baseRefName: string;
+  headRefName: string;
+  mergedAt?: string;
+}
+
+const PR_FIELDS = "number state baseRefName headRefName mergedAt repository { nameWithOwner }";
+
+/**
+ * Pull requests of an issue: those that reference or are linked to it, plus those
+ * of its repository whose branch is named after it (pattern's first group = issue number).
+ */
+export async function issuePullRequests(ref: IssueRef, branchPattern: string): Promise<PullRequestInfo[]> {
+  const data: any = await graphql(
+    `query($owner: String!, $repo: String!, $number: Int!) {
+      repository(owner: $owner, name: $repo) {
+        issue(number: $number) {
+          timelineItems(last: 100, itemTypes: [CROSS_REFERENCED_EVENT, CONNECTED_EVENT]) {
+            nodes {
+              ... on CrossReferencedEvent { source { ... on PullRequest { ${PR_FIELDS} } } }
+              ... on ConnectedEvent { subject { ... on PullRequest { ${PR_FIELDS} } } }
+            }
+          }
+        }
+        pullRequests(last: 50, orderBy: { field: UPDATED_AT, direction: ASC }) { nodes { ${PR_FIELDS} } }
+      }
+    }`,
+    { owner: ref.owner, repo: ref.repo, number: ref.number },
+  );
+  const found = new Map<string, PullRequestInfo>();
+  const add = (pr: any) => {
+    if (!pr?.number) return;
+    const info: PullRequestInfo = {
+      repo: pr.repository.nameWithOwner,
+      number: pr.number,
+      state: pr.state,
+      baseRefName: pr.baseRefName,
+      headRefName: pr.headRefName,
+      mergedAt: pr.mergedAt ?? undefined,
+    };
+    found.set(`${info.repo}#${info.number}`, info);
+  };
+  for (const n of data.repository?.issue?.timelineItems.nodes ?? []) add(n.source ?? n.subject);
+  const pattern = new RegExp(branchPattern);
+  for (const pr of data.repository?.pullRequests.nodes ?? []) {
+    const m = pattern.exec(pr.headRefName);
+    if (m?.[1] && Number(m[1]) === ref.number) add(pr);
+  }
+  return [...found.values()];
+}
+
+export interface ReleaseInfo {
+  tagName: string;
+  publishedAt: string;
+}
+
+export async function latestReleases(repo: string, count = 30): Promise<ReleaseInfo[]> {
+  const [owner, name] = repo.split("/");
+  const data: any = await graphql(
+    `query($owner: String!, $name: String!, $count: Int!) {
+      repository(owner: $owner, name: $name) {
+        releases(first: $count, orderBy: { field: CREATED_AT, direction: DESC }) { nodes { tagName publishedAt isDraft } }
+      }
+    }`,
+    { owner, name, count },
+  );
+  return (data.repository?.releases.nodes ?? [])
+    .filter((r: any) => !r.isDraft && r.publishedAt)
+    .map((r: any) => ({ tagName: r.tagName, publishedAt: r.publishedAt }));
+}
+
+/** Comment of the issue whose body contains the marker, if any. */
+export async function findComment(ref: IssueRef, marker: string): Promise<{ id: string; url: string } | undefined> {
+  const data: any = await graphql(
+    `query($owner: String!, $repo: String!, $number: Int!) {
+      repository(owner: $owner, name: $repo) { issue(number: $number) { comments(last: 100) { nodes { id url body } } } }
+    }`,
+    { owner: ref.owner, repo: ref.repo, number: ref.number },
+  );
+  const c = (data.repository?.issue?.comments.nodes ?? []).find((n: any) => n.body.includes(marker));
+  return c ? { id: c.id, url: c.url } : undefined;
+}
+
+export async function updateComment(id: string, body: string): Promise<string> {
+  const data: any = await graphql(
+    `mutation($id: ID!, $b: String!) { updateIssueComment(input: { id: $id, body: $b }) { issueComment { url } } }`,
+    { id, b: body },
+  );
+  return data.updateIssueComment.issueComment.url;
+}
+
+export async function addCommentUrl(subjectId: string, body: string): Promise<string> {
+  const data: any = await graphql(
+    `mutation($s: ID!, $b: String!) { addComment(input: { subjectId: $s, body: $b }) { commentEdge { node { url } } } }`,
+    { s: subjectId, b: body },
+  );
+  return data.addComment.commentEdge.node.url;
+}

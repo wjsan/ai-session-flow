@@ -122,16 +122,19 @@ Until the condition is met, the issue stays in review with attention ⚪, and re
 
 ## 7. Staleness
 
-A session can die without notice (terminal closed, crash). Every write updates `Session heartbeat`. A session shown as working or waiting whose heartbeat is older than the threshold (default 30 min) is **stale**:
+A session can die without notice (terminal closed, crash). Every write updates `Session heartbeat`. A session whose heartbeat is older than the threshold (default 30 min) is **stale**: its lock can be taken by another session without confirmation.
 
-- it is shown as ⚪ stopped by reconciliation;
-- its lock can be taken by another session without confirmation.
+What reconciliation shows as ⚪ stopped:
+
+- a session shown as **working** whose heartbeat is stale (working sessions write all the time; silence means it died);
+- a session whose **agent process is gone**, when it ran on the machine doing the reconciliation (the agent's process id is recorded at session start);
+- a session shown as **waiting** is *not* stopped by age alone: waiting for the person for hours is normal, and is exactly what the board must keep showing.
 
 ## 8. Checkpoints and moving between machines
 
 A session lives on one machine. Its conversation and any work not pushed stay there. The status does not: it is on GitHub. To let another machine (or another agent) continue:
 
-- **Checkpoint comment.** At each stage change the session rewrites its checkpoint comment on the issue: where it is, what was tried and ruled out, what is next, and open questions. A session that takes over reads it first. It replaces most of the lost conversation.
+- **Checkpoint comment.** At each stage change the session rewrites its checkpoint comment on the issue: where it is, what was tried and ruled out, what is next, and open questions. A session that takes over reads it first. It replaces most of the lost conversation. The summary is written by the agent (`ai-session-flow checkpoint --body …`); the hooks remind it at each stage change, and the CLI adds the stage, the branch, the commit and the uncommitted files.
 - **Automatic push.** At each checkpoint the session commits nothing on its own, but pushes the issue branch, so its commits never stay only on one machine. Uncommitted changes still stay local; the checkpoint lists them (files changed) so the next session knows something may be left behind.
 - **Taking over from another machine:**
   - previous session stale (§7): the new session takes the issue, marks the previous one as abandoned and links to it;

@@ -1,11 +1,13 @@
 /** Explicit CLI commands: change the session locally, then flush right away and report. */
+import { execFileSync } from "node:child_process";
 import { findConfigPath } from "./config.js";
+import { addCommentUrl, findComment, getOrAddItem, getProject, updateComment } from "./project.js";
 import { flushOnce } from "./flush.js";
 import { gitInfo } from "./git.js";
 import { formatRef, issueFromBranch, parseIssueRef } from "./issue-ref.js";
 import { applyStage, requestBind, requestRelease, setAttention, usable } from "./local.js";
 import type { Attention, ProgressStage } from "./stages.js";
-import { newSession, saveSession, updateSession, type SessionState } from "./state.js";
+import { loadSession, newSession, saveSession, sessionKey, updateSession, type SessionState } from "./state.js";
 import { sessionConfig } from "./flush.js";
 
 export class LockError extends Error {}
@@ -103,4 +105,77 @@ export async function abandon(id: string, issueText: string | undefined, cwd = p
   });
   await flushAndCheck(id, key);
   return key;
+}
+
+export interface CheckpointResult {
+  key: string;
+  url: string;
+  push: string;
+}
+
+/**
+ * Rewrites the session's checkpoint comment on the issue (spec §8) and pushes the
+ * issue branch, so another machine or agent can take over. Commits nothing.
+ */
+export async function checkpoint(id: string, issueText: string | undefined, summary: string, cwd = process.cwd()): Promise<CheckpointResult> {
+  const s = loadSession(id);
+  if (!s) throw new Error(`Session ${id} not found on this machine.`);
+  const key = resolveIssue(s, issueText, cwd);
+  const issue = s.issues[key];
+  const ref = parseIssueRef(key);
+  const config = sessionConfig(s);
+
+  const git = gitInfo(cwd);
+  const onIssueBranch = !!git?.branch && git.owner === ref.owner && issueFromBranch(git.branch, config.branchPattern) === ref.number;
+  const push = onIssueBranch ? pushBranch(git!.root, git!.branch!) : "not on a branch of this issue, nothing pushed";
+  const head = onIssueBranch ? gitOut(git!.root, ["rev-parse", "--short", "HEAD"]) : undefined;
+  const dirty = onIssueBranch ? gitOut(git!.root, ["status", "--porcelain"])?.split(/\r?\n/).filter(Boolean).map((l) => l.slice(3)) : undefined;
+
+  const marker = `<!-- ai-session-flow:checkpoint session=${sessionKey(s)} -->`;
+  const lines = [
+    marker,
+    `🧭 **Checkpoint** — stage **${config.stages[issue.max]}**${issue.active.length ? ` (active: ${issue.active.map((a) => config.stages[a]).join(", ")})` : ""} · ${new Date().toISOString()}`,
+    "",
+    `- Session: \`${sessionKey(s)}\``,
+  ];
+  if (onIssueBranch) {
+    lines.push(`- Branch: \`${git!.branch}\` at \`${head ?? "?"}\` — ${push}`);
+    lines.push(dirty?.length ? `- ⚠️ Uncommitted on ${s.machine}: ${dirty.slice(0, 20).map((d) => `\`${d}\``).join(", ")}${dirty.length > 20 ? ` and ${dirty.length - 20} more` : ""}` : "- No uncommitted changes.");
+  }
+  lines.push("", summary.trim());
+  const body = lines.join("\n");
+
+  const existing = await findComment(ref, marker);
+  let url: string;
+  if (existing) url = await updateComment(existing.id, body);
+  else {
+    const project = await getProject(config.project.owner, config.project.number);
+    const item = await getOrAddItem(project, ref, [config.fields.session]);
+    url = await addCommentUrl(item.issueId, body);
+  }
+  return { key, url, push };
+}
+
+function gitOut(root: string, args: string[]): string | undefined {
+  try {
+    return execFileSync("git", args, { cwd: root, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], windowsHide: true }).trim();
+  } catch {
+    return undefined;
+  }
+}
+
+/** Pushes the branch (setting the upstream the first time). Returns a short status line. */
+export function pushBranch(root: string, branch: string): string {
+  const upstream = gitOut(root, ["rev-parse", "--abbrev-ref", `${branch}@{upstream}`]);
+  if (upstream) {
+    const ahead = gitOut(root, ["rev-list", "--count", `${upstream}..${branch}`]);
+    if (ahead === "0") return "pushed ✓ (up to date)";
+  }
+  try {
+    execFileSync("git", upstream ? ["push"] : ["push", "-u", "origin", branch], { cwd: root, stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
+    return "pushed ✓";
+  } catch (e: any) {
+    const msg = String(e?.stderr ?? e?.message ?? e).trim().split(/\r?\n/).pop();
+    return `⚠️ push failed: ${msg}`;
+  }
 }

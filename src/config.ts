@@ -18,7 +18,8 @@ export interface Config {
   /** Board status field and stage → column map (spec §5.1). */
   board?: { field: string; map: Partial<Record<Stage, string>> };
   validation: {
-    branch: string;
+    /** Pull requests merged into one of these branches count (e.g. develop, and main in repos without develop). */
+    branches: string[];
     ready: "merged" | "release-after-merge";
     release?: { repo: string; tag: string };
   };
@@ -126,7 +127,7 @@ export function parseConfig(text: string, path: string): Config {
     attention,
     board,
     validation: {
-      branch: raw.validation?.branch ?? "main",
+      branches: [raw.validation?.branch ?? "main"].flat().map(String),
       ready,
       release: raw.validation?.release,
     },

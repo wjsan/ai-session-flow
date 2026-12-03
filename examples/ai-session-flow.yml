@@ -38,7 +38,7 @@ board:
     done: Done
 
 validation:
-  branch: main         # pull requests merged here are ready to validate
+  branch: main         # pull requests merged here are ready to validate (or a list: [develop, main])
   ready: merged        # or release-after-merge, with:
   # release: { repo: my-org/releases, tag: "-alpha" }
 

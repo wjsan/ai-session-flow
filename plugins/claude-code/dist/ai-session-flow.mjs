@@ -7264,7 +7264,7 @@ var require_public_api = __commonJS({
       }
       return doc;
     }
-    function parse2(src, reviver, options) {
+    function parse3(src, reviver, options) {
       let _reviver = void 0;
       if (typeof reviver === "function") {
         _reviver = reviver;
@@ -7305,7 +7305,7 @@ var require_public_api = __commonJS({
         return value.toString(options);
       return new Document.Document(value, _replacer, options).toString(options);
     }
-    exports.parse = parse2;
+    exports.parse = parse3;
     exports.parseAllDocuments = parseAllDocuments;
     exports.parseDocument = parseDocument;
     exports.stringify = stringify;
@@ -7494,7 +7494,7 @@ function parseConfig(text, path) {
     attention: attention2,
     board,
     validation: {
-      branch: raw.validation?.branch ?? "main",
+      branches: [raw.validation?.branch ?? "main"].flat().map(String),
       ready,
       release: raw.validation?.release
     },
@@ -7510,40 +7510,8 @@ function parseConfig(text, path) {
   };
 }
 
-// src/flush.ts
-import { closeSync as closeSync2, openSync as openSync2, readFileSync as readFileSync3, unlinkSync as unlinkSync2, writeFileSync as writeFileSync2 } from "node:fs";
-import { join as join3 } from "node:path";
-
-// src/issue-ref.ts
-function formatRef(ref) {
-  return `${ref.owner}/${ref.repo}#${ref.number}`;
-}
-function parseRemoteUrl(url) {
-  const m = /github\.com[:/]([^/]+)\/([^/]+?)(?:\.git)?\/?$/.exec(url.trim());
-  return m ? { owner: m[1], repo: m[2] } : void 0;
-}
-function parseIssueRef(text, here2) {
-  const value = text.trim();
-  let m = /^https:\/\/github\.com\/([^/]+)\/([^/]+)\/issues\/(\d+)/.exec(value);
-  if (m) return { owner: m[1], repo: m[2], number: Number(m[3]) };
-  m = /^([^/#\s]+)\/([^/#\s]+)#(\d+)$/.exec(value);
-  if (m) return { owner: m[1], repo: m[2], number: Number(m[3]) };
-  m = /^([^/#\s]+)#(\d+)$/.exec(value);
-  if (m) {
-    if (!here2) throw new Error(`"${value}": cannot tell the owner outside a GitHub repository; use owner/repo#N.`);
-    return { owner: here2.owner, repo: m[1], number: Number(m[2]) };
-  }
-  m = /^#?(\d+)$/.exec(value);
-  if (m) {
-    if (!here2) throw new Error(`"${value}": not inside a GitHub repository; use owner/repo#N.`);
-    return { owner: here2.owner, repo: here2.repo, number: Number(m[1]) };
-  }
-  throw new Error(`"${value}" is not an issue reference (owner/repo#N, #N or an issue URL).`);
-}
-function issueFromBranch(branch, pattern) {
-  const m = new RegExp(pattern).exec(branch);
-  return m?.[1] ? Number(m[1]) : void 0;
-}
+// src/commands.ts
+import { execFileSync as execFileSync2 } from "node:child_process";
 
 // src/github.ts
 import { execFileSync } from "node:child_process";
@@ -7696,6 +7664,164 @@ function forwardColumn(options, current, target) {
   if (current === void 0) return target;
   const currentIndex = options.findIndex((o) => o.name === current);
   return targetIndex > currentIndex ? target : void 0;
+}
+async function listProjectItems(project, fieldNames2) {
+  const aliases = fieldNames2.map(
+    (name, i) => `f${i}: fieldValueByName(name: ${JSON.stringify(name)}) {
+        ... on ProjectV2ItemFieldSingleSelectValue { name }
+        ... on ProjectV2ItemFieldTextValue { text }
+      }`
+  ).join("\n");
+  const items = [];
+  let after = null;
+  for (; ; ) {
+    const data = await graphql(
+      `query($id: ID!, $after: String) {
+        node(id: $id) {
+          ... on ProjectV2 {
+            items(first: 100, after: $after) {
+              pageInfo { hasNextPage endCursor }
+              nodes {
+                id
+                content { ... on Issue { id number repository { name owner { login } } } }
+                ${aliases}
+              }
+            }
+          }
+        }
+      }`,
+      { id: project.id, after }
+    );
+    const page = data.node.items;
+    for (const n of page.nodes) {
+      if (!n.content?.number) continue;
+      const values = {};
+      fieldNames2.forEach((name, i) => {
+        const v = n[`f${i}`];
+        values[name] = v?.name ?? v?.text ?? void 0;
+      });
+      items.push({
+        itemId: n.id,
+        issueId: n.content.id,
+        owner: n.content.repository.owner.login,
+        repo: n.content.repository.name,
+        number: n.content.number,
+        values
+      });
+    }
+    if (!page.pageInfo.hasNextPage) return items;
+    after = page.pageInfo.endCursor;
+  }
+}
+var PR_FIELDS = "number state baseRefName headRefName mergedAt repository { nameWithOwner }";
+async function issuePullRequests(ref, branchPattern) {
+  const data = await graphql(
+    `query($owner: String!, $repo: String!, $number: Int!) {
+      repository(owner: $owner, name: $repo) {
+        issue(number: $number) {
+          timelineItems(last: 100, itemTypes: [CROSS_REFERENCED_EVENT, CONNECTED_EVENT]) {
+            nodes {
+              ... on CrossReferencedEvent { source { ... on PullRequest { ${PR_FIELDS} } } }
+              ... on ConnectedEvent { subject { ... on PullRequest { ${PR_FIELDS} } } }
+            }
+          }
+        }
+        pullRequests(last: 50, orderBy: { field: UPDATED_AT, direction: ASC }) { nodes { ${PR_FIELDS} } }
+      }
+    }`,
+    { owner: ref.owner, repo: ref.repo, number: ref.number }
+  );
+  const found = /* @__PURE__ */ new Map();
+  const add = (pr) => {
+    if (!pr?.number) return;
+    const info = {
+      repo: pr.repository.nameWithOwner,
+      number: pr.number,
+      state: pr.state,
+      baseRefName: pr.baseRefName,
+      headRefName: pr.headRefName,
+      mergedAt: pr.mergedAt ?? void 0
+    };
+    found.set(`${info.repo}#${info.number}`, info);
+  };
+  for (const n of data.repository?.issue?.timelineItems.nodes ?? []) add(n.source ?? n.subject);
+  const pattern = new RegExp(branchPattern);
+  for (const pr of data.repository?.pullRequests.nodes ?? []) {
+    const m = pattern.exec(pr.headRefName);
+    if (m?.[1] && Number(m[1]) === ref.number) add(pr);
+  }
+  return [...found.values()];
+}
+async function latestReleases(repo, count = 30) {
+  const [owner, name] = repo.split("/");
+  const data = await graphql(
+    `query($owner: String!, $name: String!, $count: Int!) {
+      repository(owner: $owner, name: $name) {
+        releases(first: $count, orderBy: { field: CREATED_AT, direction: DESC }) { nodes { tagName publishedAt isDraft } }
+      }
+    }`,
+    { owner, name, count }
+  );
+  return (data.repository?.releases.nodes ?? []).filter((r) => !r.isDraft && r.publishedAt).map((r) => ({ tagName: r.tagName, publishedAt: r.publishedAt }));
+}
+async function findComment(ref, marker) {
+  const data = await graphql(
+    `query($owner: String!, $repo: String!, $number: Int!) {
+      repository(owner: $owner, name: $repo) { issue(number: $number) { comments(last: 100) { nodes { id url body } } } }
+    }`,
+    { owner: ref.owner, repo: ref.repo, number: ref.number }
+  );
+  const c = (data.repository?.issue?.comments.nodes ?? []).find((n) => n.body.includes(marker));
+  return c ? { id: c.id, url: c.url } : void 0;
+}
+async function updateComment(id, body) {
+  const data = await graphql(
+    `mutation($id: ID!, $b: String!) { updateIssueComment(input: { id: $id, body: $b }) { issueComment { url } } }`,
+    { id, b: body }
+  );
+  return data.updateIssueComment.issueComment.url;
+}
+async function addCommentUrl(subjectId, body) {
+  const data = await graphql(
+    `mutation($s: ID!, $b: String!) { addComment(input: { subjectId: $s, body: $b }) { commentEdge { node { url } } } }`,
+    { s: subjectId, b: body }
+  );
+  return data.addComment.commentEdge.node.url;
+}
+
+// src/flush.ts
+import { closeSync as closeSync2, openSync as openSync2, readFileSync as readFileSync3, unlinkSync as unlinkSync2, writeFileSync as writeFileSync2 } from "node:fs";
+import { join as join3 } from "node:path";
+
+// src/issue-ref.ts
+function formatRef(ref) {
+  return `${ref.owner}/${ref.repo}#${ref.number}`;
+}
+function parseRemoteUrl(url) {
+  const m = /github\.com[:/]([^/]+)\/([^/]+?)(?:\.git)?\/?$/.exec(url.trim());
+  return m ? { owner: m[1], repo: m[2] } : void 0;
+}
+function parseIssueRef(text, here2) {
+  const value = text.trim();
+  let m = /^https:\/\/github\.com\/([^/]+)\/([^/]+)\/issues\/(\d+)/.exec(value);
+  if (m) return { owner: m[1], repo: m[2], number: Number(m[3]) };
+  m = /^([^/#\s]+)\/([^/#\s]+)#(\d+)$/.exec(value);
+  if (m) return { owner: m[1], repo: m[2], number: Number(m[3]) };
+  m = /^([^/#\s]+)#(\d+)$/.exec(value);
+  if (m) {
+    if (!here2) throw new Error(`"${value}": cannot tell the owner outside a GitHub repository; use owner/repo#N.`);
+    return { owner: here2.owner, repo: m[1], number: Number(m[2]) };
+  }
+  m = /^#?(\d+)$/.exec(value);
+  if (m) {
+    if (!here2) throw new Error(`"${value}": not inside a GitHub repository; use owner/repo#N.`);
+    return { owner: here2.owner, repo: here2.repo, number: Number(m[1]) };
+  }
+  throw new Error(`"${value}" is not an issue reference (owner/repo#N, #N or an issue URL).`);
+}
+function issueFromBranch(branch, pattern) {
+  const m = new RegExp(pattern).exec(branch);
+  return m?.[1] ? Number(m[1]) : void 0;
 }
 
 // src/state.ts
@@ -8315,6 +8441,210 @@ async function abandon(id, issueText, cwd = process.cwd()) {
   await flushAndCheck(id, key);
   return key;
 }
+async function checkpoint(id, issueText, summary, cwd = process.cwd()) {
+  const s = loadSession(id);
+  if (!s) throw new Error(`Session ${id} not found on this machine.`);
+  const key = resolveIssue(s, issueText, cwd);
+  const issue = s.issues[key];
+  const ref = parseIssueRef(key);
+  const config = sessionConfig(s);
+  const git = gitInfo(cwd);
+  const onIssueBranch = !!git?.branch && git.owner === ref.owner && issueFromBranch(git.branch, config.branchPattern) === ref.number;
+  const push = onIssueBranch ? pushBranch(git.root, git.branch) : "not on a branch of this issue, nothing pushed";
+  const head = onIssueBranch ? gitOut(git.root, ["rev-parse", "--short", "HEAD"]) : void 0;
+  const dirty = onIssueBranch ? gitOut(git.root, ["status", "--porcelain"])?.split(/\r?\n/).filter(Boolean).map((l) => l.slice(3)) : void 0;
+  const marker = `<!-- ai-session-flow:checkpoint session=${sessionKey(s)} -->`;
+  const lines = [
+    marker,
+    `\u{1F9ED} **Checkpoint** \u2014 stage **${config.stages[issue.max]}**${issue.active.length ? ` (active: ${issue.active.map((a) => config.stages[a]).join(", ")})` : ""} \xB7 ${(/* @__PURE__ */ new Date()).toISOString()}`,
+    "",
+    `- Session: \`${sessionKey(s)}\``
+  ];
+  if (onIssueBranch) {
+    lines.push(`- Branch: \`${git.branch}\` at \`${head ?? "?"}\` \u2014 ${push}`);
+    lines.push(dirty?.length ? `- \u26A0\uFE0F Uncommitted on ${s.machine}: ${dirty.slice(0, 20).map((d) => `\`${d}\``).join(", ")}${dirty.length > 20 ? ` and ${dirty.length - 20} more` : ""}` : "- No uncommitted changes.");
+  }
+  lines.push("", summary.trim());
+  const body = lines.join("\n");
+  const existing = await findComment(ref, marker);
+  let url;
+  if (existing) url = await updateComment(existing.id, body);
+  else {
+    const project = await getProject(config.project.owner, config.project.number);
+    const item = await getOrAddItem(project, ref, [config.fields.session]);
+    url = await addCommentUrl(item.issueId, body);
+  }
+  return { key, url, push };
+}
+function gitOut(root, args) {
+  try {
+    return execFileSync2("git", args, { cwd: root, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], windowsHide: true }).trim();
+  } catch {
+    return void 0;
+  }
+}
+function pushBranch(root, branch) {
+  const upstream = gitOut(root, ["rev-parse", "--abbrev-ref", `${branch}@{upstream}`]);
+  if (upstream) {
+    const ahead = gitOut(root, ["rev-list", "--count", `${upstream}..${branch}`]);
+    if (ahead === "0") return "pushed \u2713 (up to date)";
+  }
+  try {
+    execFileSync2("git", upstream ? ["push"] : ["push", "-u", "origin", branch], { cwd: root, stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
+    return "pushed \u2713";
+  } catch (e) {
+    const msg = String(e?.stderr ?? e?.message ?? e).trim().split(/\r?\n/).pop();
+    return `\u26A0\uFE0F push failed: ${msg}`;
+  }
+}
+
+// src/sync.ts
+import { existsSync as existsSync4, readFileSync as readFileSync5, writeFileSync as writeFileSync3 } from "node:fs";
+import { join as join5 } from "node:path";
+
+// src/agent-process.ts
+import { execFileSync as execFileSync3 } from "node:child_process";
+var AGENT_NAMES = /^(claude|codex|cursor-agent)(\.exe)?$/i;
+function listProcesses() {
+  try {
+    if (process.platform === "win32") {
+      const out2 = execFileSync3(
+        "powershell.exe",
+        ["-NoProfile", "-NonInteractive", "-Command", 'Get-CimInstance Win32_Process | ForEach-Object { "$($_.ProcessId)`t$($_.ParentProcessId)`t$($_.Name)" }'],
+        { encoding: "utf8", windowsHide: true, timeout: 15e3, stdio: ["ignore", "pipe", "ignore"] }
+      );
+      return parse2(out2);
+    }
+    const out = execFileSync3("ps", ["-A", "-o", "pid=,ppid=,comm="], { encoding: "utf8", timeout: 5e3, stdio: ["ignore", "pipe", "ignore"] });
+    return out.split("\n").map((line) => /^\s*(\d+)\s+(\d+)\s+(.+?)\s*$/.exec(line)).filter((m) => !!m).map((m) => ({ pid: Number(m[1]), ppid: Number(m[2]), name: m[3].split("/").pop() }));
+  } catch {
+    return [];
+  }
+}
+function parse2(out) {
+  return out.split(/\r?\n/).map((line) => line.split("	")).filter((p) => p.length === 3 && p[0]).map(([pid, ppid, name]) => ({ pid: Number(pid), ppid: Number(ppid), name }));
+}
+function findAgentPid(processes, start2 = process.pid) {
+  const byPid = new Map(processes.map((p) => [p.pid, p]));
+  let current = byPid.get(start2);
+  for (let depth = 0; current && depth < 20; depth++) {
+    if (current.pid !== start2 && AGENT_NAMES.test(current.name)) return current.pid;
+    if (current.ppid === current.pid) break;
+    current = byPid.get(current.ppid);
+  }
+  return void 0;
+}
+function agentAlive(processes, pid) {
+  const p = processes.find((x) => x.pid === pid);
+  return !!p && AGENT_NAMES.test(p.name);
+}
+
+// src/sync.ts
+function readiness(config, prs, releases) {
+  const relevant = prs.filter((p) => config.validation.branches.includes(p.baseRefName));
+  const merged = relevant.filter((p) => p.state === "MERGED" && p.mergedAt);
+  const open = relevant.filter((p) => p.state === "OPEN");
+  if (!merged.length) return { ready: false, reason: "no pull request merged yet" };
+  if (open.length) return { ready: false, reason: `still open: ${open.map((p) => `${p.repo}#${p.number}`).join(", ")}` };
+  const list = merged.map((p) => `${p.repo}#${p.number}`).join(", ");
+  if (config.validation.ready === "merged") return { ready: true, reason: `merged: ${list}` };
+  const lastMerge = Math.max(...merged.map((p) => Date.parse(p.mergedAt)));
+  const tag = new RegExp(config.validation.release.tag);
+  const release2 = (releases ?? []).filter((r) => tag.test(r.tagName) && Date.parse(r.publishedAt) > lastMerge).sort((a, b) => Date.parse(a.publishedAt) - Date.parse(b.publishedAt))[0];
+  if (!release2) return { ready: false, reason: `merged (${list}), waiting for a release of ${config.validation.release.repo} after the merge` };
+  return { ready: true, reason: `merged: ${list}; release ${release2.tagName} published after the merge` };
+}
+async function sync(config, opts = {}) {
+  const now = opts.now ?? /* @__PURE__ */ new Date();
+  const f = config.fields;
+  const project = await getProject(config.project.owner, config.project.number);
+  const items = await listProjectItems(project, fieldNames(config));
+  const boardOptions = config.board ? project.fields.get(config.board.field)?.options : void 0;
+  const report = { toValidation: [], waiting: [], stopped: [] };
+  const writes = [];
+  const comments = [];
+  let releases;
+  if (config.validation.ready === "release-after-merge" && items.some((i) => i.values[f.stage] === config.stages.review)) {
+    releases = await latestReleases(config.validation.release.repo);
+  }
+  const local = new Map(listSessions().map((s) => [sessionKey(s), s]));
+  const processes = opts.processes ?? ([...local.values()].some((s) => s.agentPid) ? listProcesses() : []);
+  for (const item of items) {
+    const key = formatRef(item);
+    const v = item.values;
+    if (v[f.stage] === config.stages.review) {
+      const r = readiness(config, await issuePullRequests(item, config.branchPattern), releases);
+      if (r.ready) {
+        writes.push({ itemId: item.itemId, field: f.stage, option: config.stages.validation });
+        writes.push({ itemId: item.itemId, field: f.attention, option: config.attention.stopped });
+        const target = config.board?.map.validation;
+        if (config.board && target && boardOptions) {
+          const column = forwardColumn(boardOptions, v[config.board.field], target);
+          if (column) writes.push({ itemId: item.itemId, field: config.board.field, option: column });
+        }
+        comments.push({
+          issueId: item.issueId,
+          body: `<!-- ai-session-flow:ready-to-validate -->
+\u2705 **Ready to validate** \u2014 ${r.reason}.
+
+Start a validation session on this issue (see the validation script comment).`
+        });
+        report.toValidation.push({ issue: key, reason: r.reason });
+        moveLocalSessions(key, "validation");
+        continue;
+      }
+      report.waiting.push({ issue: key, reason: r.reason });
+    }
+    const attention2 = v[f.attention];
+    if (attention2 && attention2 !== config.attention.stopped) {
+      const holder = v[f.session];
+      const session = holder ? local.get(holder) : void 0;
+      let reason;
+      if (session?.agentPid && processes.length && !agentAlive(processes, session.agentPid)) {
+        reason = "agent process is gone";
+      } else if (attention2 === config.attention.working && isStale(config, v[f.heartbeat], now)) {
+        reason = `no activity since ${v[f.heartbeat] ?? "ever"}`;
+      }
+      if (reason) {
+        writes.push({ itemId: item.itemId, field: f.attention, option: config.attention.stopped });
+        report.stopped.push({ issue: key, reason });
+        if (session) {
+          updateSession(session.id, (s) => {
+            if (s) s.attention = "stopped";
+            return s;
+          });
+        }
+      }
+    }
+  }
+  await writeFields(project, writes);
+  for (const c of comments) await addComment(c.issueId, c.body);
+  return report;
+}
+function moveLocalSessions(key, stage2) {
+  for (const s of listSessions()) {
+    const issue = s.issues[key];
+    if (!issue || issue.lost || issue.max === "abandoned") continue;
+    updateSession(s.id, (x) => {
+      const i = x?.issues[key];
+      if (i) {
+        i.max = stage2;
+        i.active = [stage2];
+      }
+      return x;
+    });
+  }
+}
+var SYNC_INTERVAL_MS = 5 * 6e4;
+async function syncIfDue(config, now = /* @__PURE__ */ new Date()) {
+  const file = join5(stateDir(), `last-sync-${config.project.owner}-${config.project.number}`);
+  if (existsSync4(file) && now.getTime() - Number(readFileSync5(file, "utf8")) < SYNC_INTERVAL_MS) return void 0;
+  writeFileSync3(file, String(now.getTime()));
+  return sync(config, { now });
+}
+
+// src/cli.ts
+import { readFileSync as readFileSync7 } from "node:fs";
 
 // src/classify.ts
 var DEFAULT_RUN_PATTERNS = [
@@ -8370,10 +8700,12 @@ function classifyTool(toolName, input, patterns) {
 }
 
 // src/hooks.ts
-import { readFileSync as readFileSync5 } from "node:fs";
+import { readFileSync as readFileSync6 } from "node:fs";
 var AGENT = "claude-code";
+var scriptPath = process.argv[1] ?? "ai-session-flow";
 function handleHook(input, script, now = /* @__PURE__ */ new Date()) {
   if (!input?.session_id || !input.hook_event_name) return {};
+  scriptPath = script;
   const event = input.hook_event_name;
   const cwd = input.cwd ?? process.cwd();
   let config;
@@ -8384,8 +8716,7 @@ function handleHook(input, script, now = /* @__PURE__ */ new Date()) {
       s = newSession(AGENT, input.session_id, cwd, path);
     }
     if (!s.configPath) return s;
-    config = parseConfig(readFileSync5(s.configPath, "utf8"), s.configPath);
-    s.agentPid = process.ppid;
+    config = parseConfig(readFileSync6(s.configPath, "utf8"), s.configPath);
     applyEvent(s, config, input, now);
     return s;
   });
@@ -8430,7 +8761,14 @@ function applyEvent(s, config, input, now) {
       const shellCwd = input.cwd ?? s.cwd;
       for (const effect of classifyTool(input.tool_name ?? "", input.tool_input, compilePatterns(config.classify))) {
         const where = effect.kind === "edit" ? effect.path || shellCwd : effect.cwd ?? shellCwd;
-        applyEffect(s, config, effect, gitInfo(where), now);
+        const before = Object.fromEntries(Object.entries(s.issues).map(([k, i]) => [k, i.max]));
+        const key = applyEffect(s, config, effect, gitInfo(where), now);
+        const issue = key ? s.issues[key] : void 0;
+        if (key && issue && before[key] !== void 0 && before[key] !== issue.max) {
+          s.notices.push(
+            `the stage of ${key} is now ${config.stages[issue.max]}. Update the checkpoint (it also pushes the branch): ${cliCommand(scriptPath)} checkpoint --session ${s.id} --issue ${key} --body "<where you are; what was tried and ruled out; what is next; open questions>"`
+          );
+        }
       }
       return;
     }
@@ -8460,17 +8798,34 @@ function sessionStartContext(s, config, script) {
     "Stages and attention are updated automatically from your tool calls. Working on a branch named after an issue (e.g. 42-slug) binds that issue.",
     `To bind an issue explicitly (ask the person if it is unclear which one): ${cli} bind <owner/repo#N> --session ${s.id}`,
     `Stages the hooks cannot see are set explicitly, e.g. when validation is finished: ${cli} stage done --session ${s.id}`,
-    `Other commands: focus <issue>, abandon [<issue>], status (always pass --session ${s.id}).`
+    `When the stage changes you will be asked to update the checkpoint comment (${cli} checkpoint --session ${s.id} --body "..."): it lets another session or machine continue, and it pushes the branch.`,
+    `Other commands: focus <issue>, abandon [<issue>], sync, status (always pass --session ${s.id}).`
   ];
   return lines.join("\n");
 }
 async function handleFlushHook(input) {
   if (!input?.session_id) return;
-  const s = loadSession(input.session_id);
+  const s0 = loadSession(input.session_id);
+  if (!s0 && !findConfigPath(input.cwd ?? process.cwd())) return;
+  let s = s0;
+  for (let i = 0; !s && i < 20; i++) {
+    await new Promise((r) => setTimeout(r, 150));
+    s = loadSession(input.session_id);
+  }
   if (!s?.configPath) return;
   if (input.hook_event_name === "SessionEnd") {
     await flushOnce(s.id);
     return;
+  }
+  if (input.hook_event_name === "SessionStart") {
+    const pid = findAgentPid(listProcesses());
+    if (pid) {
+      updateSession(s.id, (x) => {
+        if (x) x.agentPid = pid;
+        return x;
+      });
+    }
+    await syncIfDue(parseConfig(readFileSync6(s.configPath, "utf8"), s.configPath));
   }
   await flushLoop(s.id);
 }
@@ -8535,7 +8890,7 @@ async function init(config, dryRun = false) {
 }
 
 // src/version.ts
-var VERSION = "0.2.2";
+var VERSION = "0.3.0";
 
 // src/cli.ts
 var HELP = `ai-session-flow ${VERSION} \u2014 track AI coding sessions on a GitHub Project board
@@ -8553,6 +8908,9 @@ Usage: ai-session-flow <command> [options]
   attention <working|waiting|stopped>
                                    set the attention on every issue the session holds
   abandon [<issue>]                abandon the issue (default: branch or focus) and release the lock
+  checkpoint [--issue <issue>] (--body <text> | --body-file <file>)
+                                   rewrite this session's checkpoint comment and push the issue branch
+  sync [--json]                    move merged work to validation, stop dead sessions (whole Project)
   status [--json]                  list the sessions on this machine
   flush [--loop]                   send the session's pending changes to GitHub
   hook                             handle an agent hook event (JSON on stdin); used by the plugins
@@ -8670,6 +9028,25 @@ async function main(argv) {
       else {
         const r = await flushOnce(id);
         for (const m of r.lost) console.error(`lock: ${m}`);
+      }
+      return 0;
+    }
+    case "checkpoint": {
+      const body = str(args.flags["body-file"]) ? readFileSync7(str(args.flags["body-file"]), "utf8") : str(args.flags.body);
+      if (!body?.trim()) throw new Error("checkpoint needs --body or --body-file: where you are, what was tried, what is next, open questions.");
+      const r = await checkpoint(sessionId(args), str(args.flags.issue), body);
+      console.log(`checkpoint of ${r.key}: ${r.url}
+branch: ${r.push}`);
+      return 0;
+    }
+    case "sync": {
+      const r = await sync(loadConfig());
+      if (args.flags.json) console.log(JSON.stringify(r, null, 2));
+      else {
+        for (const x of r.toValidation) console.log(`\u2192 validation  ${x.issue}  (${x.reason})`);
+        for (const x of r.waiting) console.log(`  review      ${x.issue}  (${x.reason})`);
+        for (const x of r.stopped) console.log(`\u26AA stopped     ${x.issue}  (${x.reason})`);
+        if (!r.toValidation.length && !r.waiting.length && !r.stopped.length) console.log("nothing to change");
       }
       return 0;
     }

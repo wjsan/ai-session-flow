@@ -1,6 +1,6 @@
 {
   "name": "ai-session-flow",
-  "version": "0.2.2",
+  "version": "0.3.0",
   "description": "Track the status of every AI coding session on your GitHub Project board",
   "license": "MIT",
   "type": "module",
@@ -15,7 +15,7 @@
   },
   "scripts": {
     "build": "tsc -p .",
-    "test": "tsc -p . && node --test dist/test/unit.test.js dist/test/m2.test.js",
+    "test": "tsc -p . && node --test dist/test/unit.test.js dist/test/m2.test.js dist/test/m3.test.js",
     "prepare": "tsc -p .",
     "bundle": "node scripts/bundle.mjs"
   },

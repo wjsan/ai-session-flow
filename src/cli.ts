@@ -1,6 +1,8 @@
 #!/usr/bin/env node
 import { loadConfig } from "./config.js";
-import { abandon, attention, bind, focus, LockError, stage, start } from "./commands.js";
+import { abandon, attention, bind, checkpoint, focus, LockError, stage, start } from "./commands.js";
+import { sync } from "./sync.js";
+import { readFileSync } from "node:fs";
 import { flushLoop, flushOnce } from "./flush.js";
 import { handleFlushHook, handleHook, type HookInput } from "./hooks.js";
 import { init } from "./init.js";
@@ -23,6 +25,9 @@ Usage: ai-session-flow <command> [options]
   attention <working|waiting|stopped>
                                    set the attention on every issue the session holds
   abandon [<issue>]                abandon the issue (default: branch or focus) and release the lock
+  checkpoint [--issue <issue>] (--body <text> | --body-file <file>)
+                                   rewrite this session's checkpoint comment and push the issue branch
+  sync [--json]                    move merged work to validation, stop dead sessions (whole Project)
   status [--json]                  list the sessions on this machine
   flush [--loop]                   send the session's pending changes to GitHub
   hook                             handle an agent hook event (JSON on stdin); used by the plugins
@@ -157,6 +162,25 @@ async function main(argv: string[]): Promise<number> {
       else {
         const r = await flushOnce(id);
         for (const m of r.lost) console.error(`lock: ${m}`);
+      }
+      return 0;
+    }
+    case "checkpoint": {
+      const body = str(args.flags["body-file"]) ? readFileSync(str(args.flags["body-file"])!, "utf8") : str(args.flags.body);
+      if (!body?.trim()) throw new Error("checkpoint needs --body or --body-file: where you are, what was tried, what is next, open questions.");
+      const r = await checkpoint(sessionId(args), str(args.flags.issue), body);
+      console.log(`checkpoint of ${r.key}: ${r.url}
+branch: ${r.push}`);
+      return 0;
+    }
+    case "sync": {
+      const r = await sync(loadConfig());
+      if (args.flags.json) console.log(JSON.stringify(r, null, 2));
+      else {
+        for (const x of r.toValidation) console.log(`→ validation  ${x.issue}  (${x.reason})`);
+        for (const x of r.waiting) console.log(`  review      ${x.issue}  (${x.reason})`);
+        for (const x of r.stopped) console.log(`⚪ stopped     ${x.issue}  (${x.reason})`);
+        if (!r.toValidation.length && !r.waiting.length && !r.stopped.length) console.log("nothing to change");
       }
       return 0;
     }
