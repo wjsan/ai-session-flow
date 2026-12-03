@@ -113,9 +113,10 @@ async function main(argv: string[]): Promise<number> {
     case "attention": {
       const value = rest[0];
       if (!value || !isAttention(value)) throw new Error("attention needs working, waiting or stopped.");
-      const written = await attention(context(args), value);
+      const { written, lost } = await attention(context(args), value);
       console.log(`${value} on ${written.length ? written.join(", ") : "no issue"}`);
-      return 0;
+      for (const message of lost) console.error(`lock: ${message}`);
+      return lost.length ? 3 : 0;
     }
     case "abandon": {
       const ctx = context(args);

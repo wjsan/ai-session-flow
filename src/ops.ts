@@ -134,6 +134,7 @@ export async function bind(ctx: Context, issueText: string, opts: BindOptions = 
     previous = { key: holder, how: stale ? "stale" : "forced" };
   }
 
+  const rebind = holder === ctx.key && ctx.session.issues[key] !== undefined && ctx.session.issues[key].max !== "abandoned";
   const shown = ctx.stageFromName(item.values[fields.stage]);
   const start: ProgressStage = shown && shown !== "abandoned" ? shown : "planning";
   const now = ctx.now().toISOString();
@@ -143,12 +144,19 @@ export async function bind(ctx: Context, issueText: string, opts: BindOptions = 
   await setSingleSelect(project, item.itemId, fields.attention, ctx.config.attention.working);
   if (shown !== start) await setSingleSelect(project, item.itemId, fields.stage, ctx.config.stages[start]);
 
-  ctx.session.issues[key] = { max: start, active: [start], itemId: item.itemId };
+  // Read-then-write is not atomic: if another session bound at the same moment, the last write wins.
+  // Read back so that the loser finds out now instead of at its next write.
+  const check = await getOrAddItem(project, ref, [fields.session]);
+  if (check.values[fields.session] !== ctx.key) {
+    throw new LockError(`${key} was bound by session ${check.values[fields.session]} at the same time. Try again or use sub-issues.`);
+  }
+
+  if (!rebind) ctx.session.issues[key] = { max: start, active: [start], itemId: item.itemId };
   ctx.session.focus ??= key;
   ctx.session.attention = "working";
   ctx.save();
 
-  if (opts.comment !== false) await addComment(item.issueId, startComment(ctx, start, previous));
+  if (opts.comment !== false && !rebind) await addComment(item.issueId, startComment(ctx, start, previous));
   return key;
 }
 
@@ -202,11 +210,12 @@ async function moveBoard(ctx: Context, project: ProjectInfo, item: ProjectItem, 
   return column;
 }
 
-/** Writes attention on every issue the session still holds. */
-export async function attention(ctx: Context, value: Attention): Promise<string[]> {
+/** Writes attention on every issue the session still holds; `lost` lists the issues another session took. */
+export async function attention(ctx: Context, value: Attention): Promise<{ written: string[]; lost: string[] }> {
   ctx.session.attention = value;
   const project = await ctx.project();
   const written: string[] = [];
+  const lost: string[] = [];
   for (const [key, local] of Object.entries(ctx.session.issues)) {
     if (local.max === "abandoned") continue;
     try {
@@ -216,10 +225,11 @@ export async function attention(ctx: Context, value: Attention): Promise<string[
       written.push(key);
     } catch (e) {
       if (!(e instanceof LockError)) throw e;
+      lost.push(e.message);
     }
   }
   ctx.save();
-  return written;
+  return { written, lost };
 }
 
 export async function abandon(ctx: Context, issueKey: string): Promise<void> {

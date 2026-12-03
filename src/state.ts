@@ -78,9 +78,17 @@ export function listSessions(): SessionState[] {
     .sort((a, b) => b.lastActivity.localeCompare(a.lastActivity));
 }
 
-/** Session to act on: --session, then AI_SESSION_FLOW_SESSION, then the last one used on this machine. */
+/**
+ * Session to act on: --session, then AI_SESSION_FLOW_SESSION, then the last one used on this machine.
+ * The last-used fallback is for a person typing commands; with several sessions on one machine it can
+ * pick the wrong one, so agents and hooks must always pass the id.
+ */
 export function resolveSession(explicit?: string): SessionState {
-  const id = explicit ?? process.env.AI_SESSION_FLOW_SESSION ?? readCurrent();
+  let id = explicit ?? process.env.AI_SESSION_FLOW_SESSION;
+  if (!id) {
+    id = readCurrent();
+    if (id) console.error(`note: no --session given; using the last session used on this machine (${id}).`);
+  }
   if (!id) throw new Error("No session. Run `ai-session-flow start` first, or pass --session <id>.");
   const session = loadSession(id);
   if (!session) throw new Error(`Session ${id} not found on this machine.`);
