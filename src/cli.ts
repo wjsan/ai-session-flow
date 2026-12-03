@@ -168,7 +168,7 @@ async function main(argv: string[]): Promise<number> {
       }
       if (!sessions.length) console.log("no sessions on this machine");
       for (const s of sessions) {
-        const pending = s.version !== s.flushedVersion ? "  (changes not on GitHub yet)" : "";
+        const pending = s.version !== s.flushedVersion && Object.keys(s.issues).length ? "  (changes not on GitHub yet)" : "";
         console.log(`${s.agent}:${s.machine}:${s.id}  ${s.attention}  last ${s.lastActivity}${pending}`);
         for (const [key, i] of Object.entries(s.issues)) {
           const flags = [i.lost && "lost", i.bind && "bind pending", i.release && "release pending"].filter(Boolean).join(", ");
