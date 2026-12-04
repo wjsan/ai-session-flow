@@ -2044,7 +2044,7 @@ var require_YAMLMap = __commonJS({
       static from(schema, obj, ctx) {
         const { keepUndefined, replacer } = ctx;
         const map = new this(schema);
-        const add = (key, value) => {
+        const add2 = (key, value) => {
           if (typeof replacer === "function")
             value = replacer.call(obj, key, value);
           else if (Array.isArray(replacer) && !replacer.includes(key))
@@ -2054,10 +2054,10 @@ var require_YAMLMap = __commonJS({
         };
         if (obj instanceof Map) {
           for (const [key, value] of obj)
-            add(key, value);
+            add2(key, value);
         } else if (obj && typeof obj === "object") {
           for (const key of Object.keys(obj))
-            add(key, obj[key]);
+            add2(key, obj[key]);
         }
         if (typeof schema.sortMapEntries === "function") {
           map.items.sort(schema.sortMapEntries);
@@ -2379,9 +2379,9 @@ var require_stringifyNumber = __commonJS({
     function stringifyNumber({ format, minFractionDigits, tag, value }) {
       if (typeof value === "bigint")
         return String(value);
-      const num = typeof value === "number" ? value : Number(value);
-      if (!isFinite(num))
-        return isNaN(num) ? ".nan" : num < 0 ? "-.inf" : ".inf";
+      const num2 = typeof value === "number" ? value : Number(value);
+      if (!isFinite(num2))
+        return isNaN(num2) ? ".nan" : num2 < 0 ? "-.inf" : ".inf";
       let n = Object.is(value, -0) ? "-0" : JSON.stringify(value);
       if (!format && minFractionDigits && (!tag || tag === "tag:yaml.org,2002:float") && /^-?\d/.test(n) && !n.includes("e")) {
         let i = n.indexOf(".");
@@ -2421,8 +2421,8 @@ var require_float = __commonJS({
       test: /^[-+]?(?:\.[0-9]+|[0-9]+(?:\.[0-9]*)?)[eE][-+]?[0-9]+$/,
       resolve: (str2) => parseFloat(str2),
       stringify(node) {
-        const num = Number(node.value);
-        return isFinite(num) ? num.toExponential() : stringifyNumber.stringifyNumber(node);
+        const num2 = Number(node.value);
+        return isFinite(num2) ? num2.toExponential() : stringifyNumber.stringifyNumber(node);
       }
     };
     var float = {
@@ -2861,8 +2861,8 @@ var require_float2 = __commonJS({
       test: /^[-+]?(?:[0-9][0-9_]*)?(?:\.[0-9_]*)?[eE][-+]?[0-9]+$/,
       resolve: (str2) => parseFloat(str2.replace(/_/g, "")),
       stringify(node) {
-        const num = Number(node.value);
-        return isFinite(num) ? num.toExponential() : stringifyNumber.stringifyNumber(node);
+        const num2 = Number(node.value);
+        return isFinite(num2) ? num2.toExponential() : stringifyNumber.stringifyNumber(node);
       }
     };
     var float = {
@@ -3064,23 +3064,23 @@ var require_timestamp = __commonJS({
     function parseSexagesimal(str2, asBigInt) {
       const sign = str2[0];
       const parts = sign === "-" || sign === "+" ? str2.substring(1) : str2;
-      const num = (n) => asBigInt ? BigInt(n) : Number(n);
-      const res = parts.replace(/_/g, "").split(":").reduce((res2, p) => res2 * num(60) + num(p), num(0));
-      return sign === "-" ? num(-1) * res : res;
+      const num2 = (n) => asBigInt ? BigInt(n) : Number(n);
+      const res = parts.replace(/_/g, "").split(":").reduce((res2, p) => res2 * num2(60) + num2(p), num2(0));
+      return sign === "-" ? num2(-1) * res : res;
     }
     function stringifySexagesimal(node) {
       let { value } = node;
-      let num = (n) => n;
+      let num2 = (n) => n;
       if (typeof value === "bigint")
-        num = (n) => BigInt(n);
+        num2 = (n) => BigInt(n);
       else if (isNaN(value) || !isFinite(value))
         return stringifyNumber.stringifyNumber(node);
       let sign = "";
       if (value < 0) {
         sign = "-";
-        value *= num(-1);
+        value *= num2(-1);
       }
-      const _60 = num(60);
+      const _60 = num2(60);
       const parts = [value % _60];
       if (value < 60) {
         parts.unshift(0);
@@ -6348,15 +6348,15 @@ var require_parser = __commonJS({
     var node_process = __require("process");
     var cst = require_cst();
     var lexer = require_lexer();
-    function includesToken(list, type) {
-      for (let i = 0; i < list.length; ++i)
-        if (list[i].type === type)
+    function includesToken(list2, type) {
+      for (let i = 0; i < list2.length; ++i)
+        if (list2[i].type === type)
           return true;
       return false;
     }
-    function findNonEmptyIndex(list) {
-      for (let i = 0; i < list.length; ++i) {
-        switch (list[i].type) {
+    function findNonEmptyIndex(list2) {
+      for (let i = 0; i < list2.length; ++i) {
+        switch (list2[i].type) {
           case "space":
           case "comment":
           case "newline":
@@ -7264,7 +7264,7 @@ var require_public_api = __commonJS({
       }
       return doc;
     }
-    function parse3(src, reviver, options) {
+    function parse4(src, reviver, options) {
       let _reviver = void 0;
       if (typeof reviver === "function") {
         _reviver = reviver;
@@ -7305,7 +7305,7 @@ var require_public_api = __commonJS({
         return value.toString(options);
       return new Document.Document(value, _replacer, options).toString(options);
     }
-    exports.parse = parse3;
+    exports.parse = parse4;
     exports.parseAllDocuments = parseAllDocuments;
     exports.parseDocument = parseDocument;
     exports.stringify = stringify;
@@ -7400,7 +7400,7 @@ var SELF = /ai-session-flow\.mjs|\bai-session-flow\s+(init|start|bind|focus|stag
 var EDIT_TOOLS = /* @__PURE__ */ new Set(["Edit", "Write", "MultiEdit", "NotebookEdit"]);
 var SHELL_TOOLS = /* @__PURE__ */ new Set(["Bash", "PowerShell"]);
 function compilePatterns(extra = {}) {
-  const compile = (list) => list.map((p) => new RegExp(p, "i"));
+  const compile = (list2) => list2.map((p) => new RegExp(p, "i"));
   return {
     run: compile([...DEFAULT_RUN_PATTERNS, ...extra.run ?? []]),
     review: compile([...DEFAULT_REVIEW_PATTERNS, ...extra.review ?? []]),
@@ -7423,31 +7423,31 @@ function maskQuoted(command, shell = "posix") {
   const out = [];
   let line = "";
   let i = 0;
-  let row = 0;
+  let row2 = 0;
   let text = lines[0] ?? "";
   const ends = [];
   let hereString;
   const nextLine = () => {
     out.push(line);
     line = "";
-    row += 1;
-    if (row >= lines.length) return false;
-    while (ends.length && row < lines.length) {
+    row2 += 1;
+    if (row2 >= lines.length) return false;
+    while (ends.length && row2 < lines.length) {
       const end = ends[0];
-      const l = end.tabs ? lines[row].replace(/^\t+/, "") : lines[row];
+      const l = end.tabs ? lines[row2].replace(/^\t+/, "") : lines[row2];
       if (l.trim() === end.word) ends.shift();
-      row += 1;
+      row2 += 1;
     }
     if (hereString) {
-      while (row < lines.length && !lines[row].startsWith(hereString)) row += 1;
-      line += lines[row]?.slice(0, 2) ?? "";
-      text = lines[row]?.slice(2) ?? "";
+      while (row2 < lines.length && !lines[row2].startsWith(hereString)) row2 += 1;
+      line += lines[row2]?.slice(0, 2) ?? "";
+      text = lines[row2]?.slice(2) ?? "";
       hereString = void 0;
       i = 0;
-      return row < lines.length;
+      return row2 < lines.length;
     }
-    if (row >= lines.length) return false;
-    text = lines[row];
+    if (row2 >= lines.length) return false;
+    text = lines[row2];
     i = 0;
     return true;
   };
@@ -7478,9 +7478,9 @@ function maskQuoted(command, shell = "posix") {
       let closed = false;
       for (; ; ) {
         if (j >= text.length) {
-          if (row + 1 >= lines.length) break;
-          row += 1;
-          text = lines[row];
+          if (row2 + 1 >= lines.length) break;
+          row2 += 1;
+          text = lines[row2];
           content += "\n";
           j = 0;
           continue;
@@ -8068,20 +8068,20 @@ async function getOrAddItem(project, ref, fieldNames2) {
       }
     }
   }`;
-  const read = async () => {
+  const read2 = async () => {
     const data = await graphql(query, { owner: ref.owner, repo: ref.repo, number: ref.number });
     const issue2 = data.repository?.issue;
     if (!issue2) throw new Error(`Issue ${ref.owner}/${ref.repo}#${ref.number} not found.`);
     return issue2;
   };
-  let issue = await read();
+  let issue = await read2();
   let node = issue.projectItems.nodes.find((n) => n.project.id === project.id);
   if (!node) {
     await graphql(
       `mutation($project: ID!, $content: ID!) { addProjectV2ItemById(input: { projectId: $project, contentId: $content }) { item { id } } }`,
       { project: project.id, content: issue.id }
     );
-    issue = await read();
+    issue = await read2();
     node = issue.projectItems.nodes.find((n) => n.project.id === project.id);
     if (!node) throw new Error("Issue was added to the project but the item could not be read back.");
   }
@@ -8218,7 +8218,7 @@ async function issuePullRequests(ref, branchPattern) {
     { owner: ref.owner, repo: ref.repo, number: ref.number }
   );
   const found = /* @__PURE__ */ new Map();
-  const add = (pr) => {
+  const add2 = (pr) => {
     if (!pr?.number) return;
     const info = {
       repo: pr.repository.nameWithOwner,
@@ -8230,11 +8230,11 @@ async function issuePullRequests(ref, branchPattern) {
     };
     found.set(`${info.repo}#${info.number}`, info);
   };
-  for (const n of data.repository?.issue?.timelineItems.nodes ?? []) add(n.source ?? n.subject);
+  for (const n of data.repository?.issue?.timelineItems.nodes ?? []) add2(n.source ?? n.subject);
   const pattern = new RegExp(branchPattern);
   for (const pr of data.repository?.pullRequests.nodes ?? []) {
     const m = pattern.exec(pr.headRefName);
-    if (m?.[1] && Number(m[1]) === ref.number) add(pr);
+    if (m?.[1] && Number(m[1]) === ref.number) add2(pr);
   }
   return [...found.values()];
 }
@@ -9119,13 +9119,13 @@ function readiness(config, prs, releases) {
   const open = relevant.filter((p) => p.state === "OPEN");
   if (!merged.length) return { ready: false, reason: "no pull request merged yet" };
   if (open.length) return { ready: false, reason: `still open: ${open.map((p) => `${p.repo}#${p.number}`).join(", ")}` };
-  const list = merged.map((p) => `${p.repo}#${p.number}`).join(", ");
-  if (config.validation.ready === "merged") return { ready: true, reason: `merged: ${list}` };
+  const list2 = merged.map((p) => `${p.repo}#${p.number}`).join(", ");
+  if (config.validation.ready === "merged") return { ready: true, reason: `merged: ${list2}` };
   const lastMerge = Math.max(...merged.map((p) => Date.parse(p.mergedAt)));
   const tag = new RegExp(config.validation.release.tag);
   const release2 = (releases ?? []).filter((r) => tag.test(r.tagName) && Date.parse(r.publishedAt) > lastMerge).sort((a, b) => Date.parse(a.publishedAt) - Date.parse(b.publishedAt))[0];
-  if (!release2) return { ready: false, reason: `merged (${list}), waiting for a release of ${config.validation.release.repo} after the merge` };
-  return { ready: true, reason: `merged: ${list}; release ${release2.tagName} published after the merge` };
+  if (!release2) return { ready: false, reason: `merged (${list2}), waiting for a release of ${config.validation.release.repo} after the merge` };
+  return { ready: true, reason: `merged: ${list2}; release ${release2.tagName} published after the merge` };
 }
 function attentionVerdict(config, attention2, heartbeat, now, agent) {
   if (attention2 === "stopped") return void 0;
@@ -9256,7 +9256,7 @@ async function syncIfDue(config, now = /* @__PURE__ */ new Date()) {
 }
 
 // src/cli.ts
-import { readFileSync as readFileSync7 } from "node:fs";
+import { existsSync as existsSync6, readFileSync as readFileSync8 } from "node:fs";
 
 // src/hooks.ts
 import { readFileSync as readFileSync6 } from "node:fs";
@@ -9525,6 +9525,239 @@ async function init(config, dryRun = false) {
   return report;
 }
 
+// src/usage.ts
+import { existsSync as existsSync5, readdirSync as readdirSync2, readFileSync as readFileSync7, statSync as statSync3 } from "node:fs";
+import { homedir as homedir3 } from "node:os";
+import { basename, join as join6 } from "node:path";
+var COST_WEIGHTS = { input: 1, cacheWrite5m: 1.25, cacheWrite1h: 2, cacheRead: 0.1, output: 5 };
+var CHARS_PER_TOKEN = 4;
+var SMALL_GROUP = 10;
+var zero = () => ({ input: 0, cacheWrite5m: 0, cacheWrite1h: 0, cacheRead: 0, output: 0 });
+function num(x) {
+  return typeof x === "number" && Number.isFinite(x) && x > 0 ? x : 0;
+}
+function readTokens(usage) {
+  if (!usage || typeof usage !== "object") return zero();
+  const created = num(usage.cache_creation_input_tokens);
+  const oneHour = Math.min(num(usage.cache_creation?.ephemeral_1h_input_tokens), created);
+  return { input: num(usage.input_tokens), cacheWrite5m: created - oneHour, cacheWrite1h: oneHour, cacheRead: num(usage.cache_read_input_tokens), output: num(usage.output_tokens) };
+}
+function weighted(t) {
+  return Object.keys(COST_WEIGHTS).reduce((sum, k) => sum + t[k] * COST_WEIGHTS[k], 0);
+}
+function add(a, b) {
+  return { input: a.input + b.input, cacheWrite5m: a.cacheWrite5m + b.cacheWrite5m, cacheWrite1h: a.cacheWrite1h + b.cacheWrite1h, cacheRead: a.cacheRead + b.cacheRead, output: a.output + b.output };
+}
+function totalInput(t) {
+  return t.input + t.cacheWrite5m + t.cacheWrite1h + t.cacheRead;
+}
+function parse3(line) {
+  if (!line.trim()) return void 0;
+  try {
+    const o = JSON.parse(line);
+    return o && typeof o === "object" ? o : void 0;
+  } catch {
+    return void 0;
+  }
+}
+function injectedText(o) {
+  const a = o?.type === "attachment" ? o.attachment : void 0;
+  if (a?.type !== "hook_success" || typeof a.command !== "string" || !a.command.includes("ai-session-flow")) return void 0;
+  if (typeof a.content !== "string" || !a.content.trim()) return void 0;
+  try {
+    const extra = JSON.parse(a.content)?.hookSpecificOutput?.additionalContext;
+    if (typeof extra === "string") return extra;
+  } catch {
+  }
+  return a.content;
+}
+function isPersonPrompt(o) {
+  if (o?.type !== "user" || o.isMeta || o.isSidechain) return false;
+  const content = o.message?.content;
+  if (typeof content === "string") return content.trim().length > 0;
+  if (!Array.isArray(content)) return false;
+  return content.some((c) => c?.type === "text" && typeof c.text === "string" && c.text.trim()) && !content.some((c) => c?.type === "tool_result");
+}
+function parseTranscript(text) {
+  const out = { prompts: 0, calls: [], injectedTokens: 0 };
+  const byId = /* @__PURE__ */ new Map();
+  for (const line of text.split(/\r?\n/)) {
+    const o = parse3(line);
+    if (!o) continue;
+    if (!out.cwd && typeof o.cwd === "string") out.cwd = o.cwd;
+    if (!out.startedAt && typeof o.timestamp === "string" && !Number.isNaN(Date.parse(o.timestamp))) out.startedAt = o.timestamp;
+    const injected = injectedText(o);
+    if (injected !== void 0) {
+      out.injectedTokens += Math.ceil(injected.length / CHARS_PER_TOKEN);
+      continue;
+    }
+    if (isPersonPrompt(o)) {
+      out.prompts++;
+      continue;
+    }
+    if (o.type !== "assistant" || typeof o.message?.usage !== "object" || !o.message.usage || o.message.model === "<synthetic>") continue;
+    const tokens = readTokens(o.message.usage);
+    const id = typeof o.message.id === "string" ? o.message.id : void 0;
+    const seen = id === void 0 ? void 0 : byId.get(id);
+    if (seen !== void 0) out.calls[seen].tokens = tokens;
+    else {
+      if (id !== void 0) byId.set(id, out.calls.length);
+      out.calls.push({ tokens, injectedBefore: out.injectedTokens });
+    }
+  }
+  return out;
+}
+function sessionUsage(id, main2, subagents, tracked) {
+  const m = parseTranscript(main2);
+  const subs = subagents.map(parseTranscript);
+  let tokens = zero();
+  for (const c of [...m.calls, ...subs.flatMap((s) => s.calls)]) tokens = add(tokens, c.tokens);
+  const subagentCalls = subs.reduce((n, s) => n + s.calls.length, 0);
+  const u = {
+    id,
+    cwd: m.cwd,
+    startedAt: m.startedAt,
+    tracked,
+    calls: m.calls.length + subagentCalls,
+    subagentCalls,
+    prompts: m.prompts,
+    tokens,
+    weighted: Math.round(weighted(tokens)),
+    injectedTokens: m.injectedTokens
+  };
+  const read2 = m.calls.filter((c) => c.injectedBefore > 0);
+  const input = read2.reduce((n, c) => n + totalInput(c.tokens), 0);
+  if (m.injectedTokens > 0) u.pluginShare = input > 0 ? read2.reduce((n, c) => n + c.injectedBefore, 0) / input : 0;
+  return u;
+}
+function percentile(sorted, p) {
+  if (!sorted.length) return NaN;
+  const rank = p / 100 * (sorted.length - 1);
+  const lo = Math.floor(rank);
+  const hi = Math.ceil(rank);
+  return sorted[lo] + (sorted[hi] - sorted[lo]) * (rank - lo);
+}
+function distribution(values) {
+  const s = values.filter((v) => Number.isFinite(v)).sort((a, b) => a - b);
+  return { n: s.length, median: percentile(s, 50), p25: percentile(s, 25), p75: percentile(s, 75), p90: percentile(s, 90) };
+}
+function groupStats(sessions) {
+  const shares = sessions.flatMap((s) => s.pluginShare === void 0 ? [] : [s.pluginShare]);
+  return {
+    sessions: sessions.length,
+    small: sessions.length < SMALL_GROUP,
+    weightedPerCall: distribution(sessions.filter((s) => s.calls).map((s) => s.weighted / s.calls)),
+    weightedPerPrompt: distribution(sessions.filter((s) => s.prompts).map((s) => s.weighted / s.prompts)),
+    weightedTotal: distribution(sessions.map((s) => s.weighted)),
+    calls: distribution(sessions.map((s) => s.calls)),
+    ...shares.length ? { pluginShare: distribution(shares) } : {}
+  };
+}
+function transcriptsRoot(env = process.env, home = homedir3()) {
+  return join6(env.CLAUDE_CONFIG_DIR || join6(home, ".claude"), "projects");
+}
+function isTracked(id) {
+  return existsSync5(join6(stateDir(), "sessions", `${safeName(id)}.json`));
+}
+function list(dir) {
+  try {
+    return readdirSync2(dir);
+  } catch {
+    return [];
+  }
+}
+function read(file) {
+  try {
+    return readFileSync7(file, "utf8");
+  } catch {
+    return "";
+  }
+}
+function collectUsage(opts, tracked = isTracked) {
+  const root = opts.dir ?? transcriptsRoot();
+  const out = [];
+  for (const project of list(root)) {
+    const projectDir = join6(root, project);
+    for (const name of list(projectDir)) {
+      if (!name.endsWith(".jsonl")) continue;
+      const file = join6(projectDir, name);
+      try {
+        if (statSync3(file).mtimeMs < opts.since.getTime()) continue;
+      } catch {
+        continue;
+      }
+      const id = basename(name, ".jsonl");
+      const subDir = join6(projectDir, id, "subagents");
+      const subs = list(subDir).filter((f) => f.startsWith("agent-") && f.endsWith(".jsonl")).map((f) => read(join6(subDir, f)));
+      const u = sessionUsage(id, read(file), subs, tracked(id));
+      const start2 = u.startedAt ? Date.parse(u.startedAt) : NaN;
+      if (Number.isNaN(start2) || start2 < opts.since.getTime() || opts.until && start2 >= opts.until.getTime()) continue;
+      if (opts.project && !(u.cwd ?? "").toLowerCase().includes(opts.project.toLowerCase())) continue;
+      out.push(u);
+    }
+  }
+  return out.sort((a, b) => (a.startedAt ?? "").localeCompare(b.startedAt ?? ""));
+}
+function parseDate(value, endOfDay = false) {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value.trim());
+  const d = m ? new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]) + (endOfDay ? 1 : 0)) : new Date(value);
+  if (Number.isNaN(d.getTime())) throw new Error(`"${value}" is not a date (use YYYY-MM-DD).`);
+  return d;
+}
+function usageReport(sessions, opts) {
+  return {
+    since: opts.since.toISOString(),
+    ...opts.until ? { until: opts.until.toISOString() } : {},
+    ...opts.project ? { project: opts.project } : {},
+    weights: COST_WEIGHTS,
+    groups: { tracked: groupStats(sessions.filter((s) => s.tracked)), untracked: groupStats(sessions.filter((s) => !s.tracked)) },
+    sessions
+  };
+}
+function fmt(n) {
+  if (!Number.isFinite(n)) return "-";
+  if (n >= 1e6) return `${(n / 1e6).toFixed(1)}M`;
+  return n >= 1e4 ? `${(n / 1e3).toFixed(0)}k` : n >= 1e3 ? `${(n / 1e3).toFixed(1)}k` : n.toFixed(n < 10 && n % 1 ? 1 : 0);
+}
+function pct(n) {
+  return Number.isFinite(n) ? `${(n * 100).toFixed(2)}%` : "-";
+}
+function row(cells, widths) {
+  return cells.map((c, i) => i ? c.padStart(widths[i]) : c.padEnd(widths[i])).join("  ").trimEnd();
+}
+function formatUsage(r) {
+  const lines = [];
+  const { tracked, untracked } = r.groups;
+  lines.push(`Sessions started ${r.since.slice(0, 10)}${r.until ? ` to ${r.until.slice(0, 10)} (exclusive)` : ""}${r.project ? `, cwd containing "${r.project}"` : ""}: ${tracked.sessions} tracked, ${untracked.sessions} untracked.`);
+  lines.push("Tokens are input-token equivalents (input 1, cache write 1.25 / 2 for 1 h, cache read 0.1, output 5).");
+  lines.push("");
+  const w = [24, 9, 9, 9, 9, 9];
+  lines.push(row(["", "n", "p25", "median", "p75", "p90"], w));
+  const metrics = [["tokens per call", "weightedPerCall"], ["tokens per prompt", "weightedPerPrompt"], ["tokens per session", "weightedTotal"], ["API calls per session", "calls"]];
+  for (const [label, g] of [["tracked", tracked], ["untracked", untracked]]) {
+    lines.push(`${label}${g.small ? `  (fewer than ${SMALL_GROUP} sessions: too few to compare)` : ""}`);
+    for (const [name, key] of metrics) {
+      const d = g[key];
+      lines.push(row([`  ${name}`, String(d.n), fmt(d.p25), fmt(d.median), fmt(d.p75), fmt(d.p90)], w));
+    }
+    if (g.pluginShare) {
+      const d = g.pluginShare;
+      lines.push(row(["  plugin share (est.)", String(d.n), pct(d.p25), pct(d.median), pct(d.p75), pct(d.p90)], w));
+    }
+  }
+  const mine = r.sessions.filter((s) => s.tracked);
+  if (mine.length) {
+    lines.push("");
+    lines.push("Tracked sessions (plugin share is an estimate: injected characters / 4, re-read in every later call):");
+    const sw = [47, 7, 9, 8, 10, 12, 10];
+    lines.push(row(["session", "calls", "subagent", "prompts", "tokens", "injected", "share"], sw));
+    for (const s of mine) {
+      lines.push(row([`${s.id} ${s.startedAt?.slice(0, 10) ?? ""}`.trim(), String(s.calls), String(s.subagentCalls), String(s.prompts), fmt(s.weighted), String(s.injectedTokens), s.pluginShare === void 0 ? "-" : pct(s.pluginShare)], sw));
+    }
+  }
+  return lines.join("\n");
+}
+
 // src/version.ts
 var VERSION = "0.4.1";
 
@@ -9550,6 +9783,9 @@ Usage: ai-session-flow <command> [options]
                                    (agents with the plugin write a checkpoint block in their reply instead)
   sync [--json]                    move merged work to validation, stop dead sessions (whole Project)
   status [--json]                  list the sessions on this machine
+  usage --since <date> [--until <date>] [--project <text>] [--dir <path>] [--json]
+                                   compare the token usage of tracked and untracked sessions
+                                   from the local Claude Code transcripts (no network)
   flush [--loop]                   send the session's pending changes to GitHub
   hook                             handle an agent hook event (JSON on stdin); used by the plugins
   hook-flush                       send the session to GitHub from an async hook (JSON on stdin)
@@ -9671,7 +9907,7 @@ async function main(argv) {
       return 0;
     }
     case "checkpoint": {
-      const body = str(args.flags["body-file"]) ? readFileSync7(str(args.flags["body-file"]), "utf8") : str(args.flags.body);
+      const body = str(args.flags["body-file"]) ? readFileSync8(str(args.flags["body-file"]), "utf8") : str(args.flags.body);
       if (!body?.trim()) throw new Error("checkpoint needs --body or --body-file: where you are, what was tried, what is next, open questions.");
       console.log(`checkpoint of ${await checkpoint(sessionId(args), str(args.flags.issue), body)} published`);
       return 0;
@@ -9704,6 +9940,17 @@ async function main(argv) {
           console.log(`  ${key === s.focus ? "*" : " "} ${key}  ${i.max}${i.active.length ? ` (active: ${i.active.join(", ")})` : ""}${flags ? ` [${flags}]` : ""}`);
         }
       }
+      return 0;
+    }
+    case "usage": {
+      const since = str(args.flags.since);
+      if (!since) throw new Error("usage needs --since <date> (YYYY-MM-DD).");
+      const until = str(args.flags.until);
+      const opts = { since: parseDate(since), until: until ? parseDate(until, true) : void 0, project: str(args.flags.project), dir: str(args.flags.dir) };
+      const root = opts.dir ?? transcriptsRoot();
+      if (!existsSync6(root)) console.error(`note: no transcripts at ${root} (set CLAUDE_CONFIG_DIR or pass --dir).`);
+      const report = usageReport(collectUsage(opts), opts);
+      console.log(args.flags.json ? JSON.stringify(report, null, 2) : formatUsage(report));
       return 0;
     }
     default:

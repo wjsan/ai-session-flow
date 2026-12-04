@@ -15,7 +15,7 @@
   },
   "scripts": {
     "build": "tsc -p .",
-    "test": "tsc -p . && node --test dist/test/unit.test.js dist/test/m2.test.js dist/test/m3.test.js dist/test/budget.test.js dist/test/link.test.js dist/test/attention.test.js",
+    "test": "tsc -p . && node --test dist/test/unit.test.js dist/test/m2.test.js dist/test/m3.test.js dist/test/budget.test.js dist/test/link.test.js dist/test/attention.test.js dist/test/usage.test.js",
     "bundle": "node scripts/bundle.mjs"
   },
   "repository": {
