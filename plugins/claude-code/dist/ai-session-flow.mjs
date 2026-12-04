@@ -7370,6 +7370,172 @@ import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 
+// src/classify.ts
+var DEFAULT_RUN_PATTERNS = [
+  String.raw`\b(npm|pnpm|yarn|bun)\s+(run\s+)?(test|start|dev|build|serve)\b`,
+  String.raw`\bnpx\s+\S+`,
+  String.raw`\bnode\s+\S+`,
+  String.raw`\bdeno\s+(run|test|task)\b`,
+  String.raw`\bdotnet\s+(test|run|build|watch)\b`,
+  String.raw`\bcargo\s+(test|run|build|bench)\b`,
+  String.raw`\bgo\s+(test|run|build)\b`,
+  String.raw`\b(pytest|tox|nox)\b`,
+  String.raw`\bpython[\d.]*(\.exe)?\s+(-m\s+)?\S+`,
+  String.raw`\b(make|cmake|ninja|gradle|gradlew|mvn)\b`,
+  String.raw`\bpio\s+(run|test)\b`,
+  String.raw`\b(curl|wget|grpcurl|httpie|http)\s`,
+  String.raw`\bdocker(-compose)?\s+(run|compose|start|exec)\b`,
+  String.raw`\.(exe|sh|ps1|bat|cmd)\b`
+];
+var DEFAULT_REVIEW_PATTERNS = [String.raw`\bgh\s+pr\s+create\b`];
+var REDIRECT_PATTERN = String.raw`(^|[^\d&>])>>?\s*(?!&|/dev/null\b|\$null\b|nul\b)["']?[\w.~/\\-]`;
+var DEFAULT_COMMIT_PATTERNS = [
+  String.raw`\bgit\s+(-C\s+\S+\s+)?commit\b`,
+  String.raw`\b(sed|perl)\s+(-\w+\s+)*-i`,
+  String.raw`\|\s*tee\b`,
+  String.raw`\b(Set-Content|Add-Content|Out-File)\b`
+];
+var DEFAULT_SWITCH_PATTERNS = [String.raw`\bgit\s+(-C\s+\S+\s+)?(checkout|switch)\b`, String.raw`\bgh\s+issue\s+develop\b`];
+var SELF = /ai-session-flow\.mjs|\bai-session-flow\s+(init|start|bind|focus|stage|attention|abandon|status|flush|hook|hook-flush|help|version)\b/;
+var EDIT_TOOLS = /* @__PURE__ */ new Set(["Edit", "Write", "MultiEdit", "NotebookEdit"]);
+var SHELL_TOOLS = /* @__PURE__ */ new Set(["Bash", "PowerShell"]);
+function compilePatterns(extra = {}) {
+  const compile = (list) => list.map((p) => new RegExp(p, "i"));
+  return {
+    run: compile([...DEFAULT_RUN_PATTERNS, ...extra.run ?? []]),
+    review: compile([...DEFAULT_REVIEW_PATTERNS, ...extra.review ?? []]),
+    commit: compile(DEFAULT_COMMIT_PATTERNS),
+    redirect: new RegExp(REDIRECT_PATTERN, "i"),
+    switch: compile(DEFAULT_SWITCH_PATTERNS)
+  };
+}
+function leadingCd(command) {
+  const m = /^\s*(?:cd|Set-Location|pushd)\s+("([^"]+)"|'([^']+)'|(\S+))\s*(?:&&|;)/i.exec(command);
+  const dir = m?.[2] ?? m?.[3] ?? m?.[4];
+  if (!dir) return void 0;
+  return process.platform === "win32" ? dir.replace(/^\/([a-zA-Z])(\/|$)/, (_, d) => `${d.toUpperCase()}:/`) : dir;
+}
+var LAUNCHER = /(?:\b(?:ba|z|da|k)?sh(?:\.exe)?\s+(?:-\w+\s+)*-c|\bcmd(?:\.exe)?\s+\/[ck]|\b(?:pwsh|powershell)(?:\.exe)?\s+(?:-\w+\s+)*-(?:c|command)|\bssh\s+(?:-\S+\s+)*\S+)\s*$/i;
+var HEREDOC = /(?<![<\w\d)])<<(?!<)-?\s*(?:\\|(['"]))?([A-Za-z_][\w.-]*)\1?/g;
+function maskQuoted(command, shell = "posix") {
+  const esc = shell === "powershell" ? "`" : "\\";
+  const lines = command.split(/\r?\n/);
+  const out = [];
+  let line = "";
+  let i = 0;
+  let row = 0;
+  let text = lines[0] ?? "";
+  const ends = [];
+  let hereString;
+  const nextLine = () => {
+    out.push(line);
+    line = "";
+    row += 1;
+    if (row >= lines.length) return false;
+    while (ends.length && row < lines.length) {
+      const end = ends[0];
+      const l = end.tabs ? lines[row].replace(/^\t+/, "") : lines[row];
+      if (l.trim() === end.word) ends.shift();
+      row += 1;
+    }
+    if (hereString) {
+      while (row < lines.length && !lines[row].startsWith(hereString)) row += 1;
+      line += lines[row]?.slice(0, 2) ?? "";
+      text = lines[row]?.slice(2) ?? "";
+      hereString = void 0;
+      i = 0;
+      return row < lines.length;
+    }
+    if (row >= lines.length) return false;
+    text = lines[row];
+    i = 0;
+    return true;
+  };
+  for (; ; ) {
+    if (i >= text.length) {
+      if (!nextLine()) break;
+      continue;
+    }
+    const c = text[i];
+    if (c === esc) {
+      line += text.slice(i, i + 2);
+      i += 2;
+      continue;
+    }
+    if (c === "#" && (i === 0 || /\s/.test(text[i - 1]))) {
+      i = text.length;
+      continue;
+    }
+    if (c === "@" && (text[i + 1] === "'" || text[i + 1] === '"') && text.slice(i + 2).trim() === "") {
+      line += `@${text[i + 1]}`;
+      hereString = `${text[i + 1]}@`;
+      i = text.length;
+      continue;
+    }
+    if (c === "'" || c === '"') {
+      let content = "";
+      let j = i + 1;
+      let closed = false;
+      for (; ; ) {
+        if (j >= text.length) {
+          if (row + 1 >= lines.length) break;
+          row += 1;
+          text = lines[row];
+          content += "\n";
+          j = 0;
+          continue;
+        }
+        const d = text[j];
+        if (c === '"' && d === esc && j + 1 < text.length) {
+          content += text.slice(j, j + 2);
+          j += 2;
+          continue;
+        }
+        if (d === c) {
+          closed = true;
+          break;
+        }
+        content += d;
+        j += 1;
+      }
+      const inner = LAUNCHER.test(line) ? maskQuoted(content, /cmd|pwsh|powershell/i.test(line.slice(-40)) ? "powershell" : "posix") : "Q";
+      line += `${c}${inner}${closed ? c : ""}`;
+      i = j + 1;
+      continue;
+    }
+    if (c === "<") {
+      HEREDOC.lastIndex = i;
+      const m = HEREDOC.exec(text);
+      if (m && m.index === i && !/\$\(\([^)]*$/.test(line)) {
+        ends.push({ word: m[2], tabs: text.slice(i + 2, i + 3) === "-" });
+        line += m[0].replace(/['"\\]/g, "");
+        i += m[0].length;
+        continue;
+      }
+    }
+    line += c;
+    i += 1;
+  }
+  return out.join("\n");
+}
+function classifyTool(toolName, input, patterns) {
+  if (!input) return [];
+  if (EDIT_TOOLS.has(toolName)) {
+    const path = input.file_path ?? input.notebook_path;
+    return typeof path === "string" ? [{ kind: "edit", path }] : [];
+  }
+  if (!SHELL_TOOLS.has(toolName)) return [];
+  const command = input.command;
+  if (typeof command !== "string" || SELF.test(command)) return [];
+  const cwd = leadingCd(command);
+  const effects = [];
+  if (patterns.switch.some((r) => r.test(command))) effects.push({ kind: "switch", cwd });
+  if (patterns.commit.some((r) => r.test(command)) || patterns.redirect.test(maskQuoted(command, toolName === "PowerShell" ? "powershell" : "posix"))) effects.push({ kind: "edit", path: cwd ?? "" });
+  if (patterns.run.some((r) => r.test(command))) effects.push({ kind: "run", command, cwd });
+  if (patterns.review.some((r) => r.test(command))) effects.push({ kind: "review", command, cwd });
+  return effects;
+}
+
 // src/issue-ref.ts
 function formatRef(ref) {
   return `${ref.owner}/${ref.repo}#${ref.number}`;
@@ -7403,8 +7569,15 @@ function issueFromBranch(branch, pattern) {
 
 // src/link.ts
 var LINK_MODES = ["off", "refs", "closes"];
-function createsPullRequest(command) {
-  return /\bgh\s+pr\s+create\b/i.test(command);
+function linkKey(r) {
+  return r.url ?? `${r.repo ?? ""}@${r.branch ?? ""}`;
+}
+function createsPullRequest(command, shell = "posix") {
+  const masked = maskQuoted(command, shell);
+  return DEFAULT_REVIEW_PATTERNS.some((p) => new RegExp(p, "i").test(masked));
+}
+function pickPullRequest(nodes, headRepo) {
+  return nodes.find((n) => n.headRepository?.nameWithOwner.toLowerCase() === headRepo.toLowerCase());
 }
 function toolStdout(response) {
   if (typeof response === "string") return response;
@@ -7428,24 +7601,42 @@ function escape(text) {
 }
 function mentionsIssue(body, prRepo, issue) {
   if (!body) return false;
+  const text = body.replace(/<!--[\s\S]*?(?:-->|$)/g, " ");
   const owner = escape(issue.owner);
   const repo = escape(issue.repo);
   const n = issue.number;
-  if (new RegExp(`(?<![\\w.-])${owner}/${repo}#${n}(?!\\d)`, "i").test(body)) return true;
-  if (new RegExp(`github\\.com/${owner}/${repo}/issues/${n}(?!\\d)`, "i").test(body)) return true;
+  if (new RegExp(`(?<![\\w./-])${owner}/${repo}#${n}(?!\\w)`, "i").test(text)) return true;
+  if (new RegExp(`(?<![\\w.-])github\\.com/${owner}/${repo}/issues/${n}(?!\\w)`, "i").test(text)) return true;
   const sameRepo = prRepo.owner.toLowerCase() === issue.owner.toLowerCase() && prRepo.repo.toLowerCase() === issue.repo.toLowerCase();
-  return sameRepo && new RegExp(`(?<![\\w/#.-])#${n}(?!\\d)`).test(body);
+  if (!sameRepo) return false;
+  return new RegExp(`(?<![\\w/#.&-])#${n}(?!\\w)`).test(text) || new RegExp(`(?<![\\w./-])GH-${n}(?!\\w)`).test(text);
 }
 function linkLine(mode, issue) {
   return `${mode === "closes" ? "Closes" : "Refs"} ${formatRef(issue)}`;
 }
+function openFence(text) {
+  let open;
+  for (const line of text.split(/\r?\n/)) {
+    const m = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+    if (!m) continue;
+    const char = m[1][0];
+    if (!open) {
+      if (char === "`" && m[2].includes("`")) continue;
+      open = { char, length: m[1].length };
+    } else if (char === open.char && m[1].length >= open.length && !m[2].trim()) {
+      open = void 0;
+    }
+  }
+  return open && open.char.repeat(open.length);
+}
 function linkedBody(mode, body, prRepo, issue) {
   if (mode === "off" || mentionsIssue(body, prRepo, issue)) return void 0;
   const line = linkLine(mode, issue);
-  const text = (body ?? "").trimEnd();
-  return text ? `${text}
-
-${line}` : line;
+  const text = (body ?? "").replace(/(?:\r?\n[ \t]*)+$/, "");
+  if (!text.trim()) return line;
+  const eol = text.includes("\r\n") ? "\r\n" : "\n";
+  const fence = openFence(text);
+  return `${text}${eol}${fence ? `${fence}${eol}` : ""}${eol}${line}`;
 }
 
 // src/stages.ts
@@ -8039,20 +8230,28 @@ async function latestReleases(repo, count = 30) {
 }
 var PR_BODY_FIELDS = "id number url body repository { nameWithOwner }";
 async function findPullRequest(owner, repo, which) {
-  const data = typeof which === "number" ? await graphql(
-    `query($owner: String!, $repo: String!, $number: Int!) {
-            repository(owner: $owner, name: $repo) { pullRequest(number: $number) { ${PR_BODY_FIELDS} } }
-          }`,
-    { owner, repo, number: which }
-  ) : await graphql(
-    `query($owner: String!, $repo: String!, $head: String!) {
-            repository(owner: $owner, name: $repo) {
-              pullRequests(headRefName: $head, states: OPEN, first: 1, orderBy: { field: CREATED_AT, direction: DESC }) { nodes { ${PR_BODY_FIELDS} } }
-            }
-          }`,
-    { owner, repo, head: which }
-  );
-  const pr = typeof which === "number" ? data.repository?.pullRequest : data.repository?.pullRequests.nodes[0];
+  let pr;
+  if (typeof which === "number") {
+    const data = await graphql(
+      `query($owner: String!, $repo: String!, $number: Int!) {
+        repository(owner: $owner, name: $repo) { pullRequest(number: $number) { ${PR_BODY_FIELDS} } }
+      }`,
+      { owner, repo, number: which }
+    );
+    pr = data.repository?.pullRequest;
+  } else {
+    const data = await graphql(
+      `query($owner: String!, $repo: String!, $head: String!) {
+        repository(owner: $owner, name: $repo) {
+          pullRequests(headRefName: $head, states: OPEN, first: 10, orderBy: { field: CREATED_AT, direction: DESC }) {
+            nodes { ${PR_BODY_FIELDS} headRepository { nameWithOwner } }
+          }
+        }
+      }`,
+      { owner, repo, head: which }
+    );
+    pr = pickPullRequest(data.repository?.pullRequests.nodes ?? [], `${owner}/${repo}`);
+  }
   return pr ? { id: pr.id, repo: pr.repository.nameWithOwner, number: pr.number, url: pr.url, body: pr.body ?? "" } : void 0;
 }
 async function updatePullRequestBody(id, body) {
@@ -8157,18 +8356,28 @@ function applyEffect(s, config, effect, git, now) {
   if (from !== issue.max && !issue.bind) queueCard(s, key, { events: [`${config.stages[from]} \u2192 ${config.stages[issue.max]}`] }, now);
   return key;
 }
-function queueLink(s, config, key, command, stdout, git, cwd, now) {
+function queueLink(s, config, key, command, stdout, git, now, shell = "posix") {
   const issue = key ? s.issues[key] : void 0;
-  if (config.link.pullRequest === "off" || !usable(issue) || !createsPullRequest(command)) return false;
-  issue.linkPr = {
+  if (config.link.pullRequest === "off" || !usable(issue) || !createsPullRequest(command, shell)) return false;
+  const request = {
     url: pullRequestUrl(stdout),
     repo: git?.owner && git.repo ? `${git.owner}/${git.repo}` : void 0,
     branch: git?.branch,
-    cwd,
     at: now.toISOString()
   };
+  const same = linkKey(request);
+  issue.linkPrs = [...(issue.linkPrs ?? []).filter((r) => linkKey(r) !== same), request];
   touch(s, now);
   return true;
+}
+function claimLinks(s, key, requests) {
+  const issue = s.issues[key];
+  if (!issue?.linkPrs?.length) return [];
+  const wanted = new Set(requests.map((r) => `${linkKey(r)}|${r.at}`));
+  const claimed = issue.linkPrs.filter((r) => wanted.has(`${linkKey(r)}|${r.at}`));
+  const rest = issue.linkPrs.filter((r) => !wanted.has(`${linkKey(r)}|${r.at}`));
+  issue.linkPrs = rest.length ? rest : void 0;
+  return claimed;
 }
 function queueCard(s, key, u, now) {
   const issue = s.issues[key];
@@ -8255,6 +8464,14 @@ function migrate(s) {
   s.version ??= 0;
   s.flushedVersion ??= 0;
   s.notices ??= [];
+  for (const issue of Object.values(s.issues ?? {})) {
+    const old = issue.linkPr;
+    if (old) {
+      const { url, repo, branch, at } = old;
+      issue.linkPrs = [...issue.linkPrs ?? [], { url, repo, branch, at }];
+      delete issue.linkPr;
+    }
+  }
   return s;
 }
 function writeSession(session) {
@@ -8443,6 +8660,29 @@ async function linkPullRequest(config, key, request) {
   await updatePullRequestBody(pr.id, body);
   return `\u{1F517} linked PR ${pr.repo}#${pr.number}`;
 }
+async function linkQueued(id, key, requests, link, now = () => /* @__PURE__ */ new Date()) {
+  let claimed = [];
+  updateSession(id, (s) => {
+    if (s) claimed = claimLinks(s, key, requests);
+    return s;
+  });
+  let card;
+  for (const request of claimed) {
+    let event;
+    try {
+      event = await link(request);
+    } catch (e) {
+      if (process.env.AI_SESSION_FLOW_DEBUG) console.error(`link ${key}:`, e);
+      continue;
+    }
+    if (!event) continue;
+    updateSession(id, (s) => {
+      if (s && queueCard(s, key, { events: [event] }, now())) card = structuredClone(s.issues[key].card);
+      return s;
+    });
+  }
+  return card;
+}
 var projectCache = /* @__PURE__ */ new Map();
 async function flushOnce(id, now = () => /* @__PURE__ */ new Date()) {
   const snapshot = loadSession(id);
@@ -8475,23 +8715,20 @@ async function flushOnce(id, now = () => /* @__PURE__ */ new Date()) {
       o.plan.started = void 0;
     }
   }
-  const linked = /* @__PURE__ */ new Map();
+  const linkedCards = /* @__PURE__ */ new Map();
   for (const [key, o] of outcomes) {
-    const request = snapshot.issues[key].linkPr;
-    if (!request || o.plan.lost) continue;
-    try {
-      const event = await linkPullRequest(config, key, request);
-      if (event) linked.set(key, event);
-    } catch (e) {
-      if (process.env.AI_SESSION_FLOW_DEBUG) console.error(`link ${key}:`, e);
-    }
+    const requests = snapshot.issues[key].linkPrs;
+    if (!requests?.length || o.plan.lost) continue;
+    const card = await linkQueued(id, key, requests, (r) => linkPullRequest(config, key, r), now);
+    if (card) linkedCards.set(key, card);
   }
   const published = /* @__PURE__ */ new Map();
   for (const [key, o] of outcomes) {
     const issue = snapshot.issues[key];
     if (o.plan.lost) continue;
-    const turnOver = snapshot.attention !== "working" || !!issue.release || !!issue.card?.immediate;
-    const card = turnOver ? issue.card : void 0;
+    const queued = linkedCards.get(key) ?? issue.card;
+    const turnOver = snapshot.attention !== "working" || !!issue.release || !!queued?.immediate;
+    const card = turnOver ? queued : void 0;
     if (!card && !o.plan.started) continue;
     const max = o.plan.stages?.max ?? issue.max;
     const ref = parseIssueRef(key);
@@ -8503,13 +8740,12 @@ async function flushOnce(id, now = () => /* @__PURE__ */ new Date()) {
         branch: branchLine(config, ref, issue.root, snapshot.machine),
         request: card?.request,
         report: card?.report,
-        events: [...o.plan.started ? [o.plan.started] : [], ...card?.events ?? [], ...linked.has(key) ? [linked.get(key)] : []],
+        events: [...o.plan.started ? [o.plan.started] : [], ...card?.events ?? []],
         at: now().toISOString()
       },
       { notify: card?.notify }
     );
     if (card) published.set(key, card.at);
-    linked.delete(key);
   }
   const lost = [];
   updateSession(id, (s) => {
@@ -8522,7 +8758,7 @@ async function flushOnce(id, now = () => /* @__PURE__ */ new Date()) {
       if (o.plan.lost) {
         issue.lost = true;
         issue.bind = void 0;
-        issue.linkPr = void 0;
+        issue.linkPrs = void 0;
         issue.active = [];
         s.notices.push(o.plan.lost);
         lost.push(o.plan.lost);
@@ -8541,9 +8777,7 @@ async function flushOnce(id, now = () => /* @__PURE__ */ new Date()) {
         issue.release = void 0;
       }
       if (issue.card && published.get(key) === issue.card.at) issue.card = void 0;
-      if (issue.linkPr && issue.linkPr.at === snapshot.issues[key].linkPr?.at) issue.linkPr = void 0;
     }
-    for (const [key, event] of linked) queueCard(s, key, { events: [event] }, now());
     if (!retryAt) s.attentionImmediate = false;
     s.flushedVersion = Math.max(s.flushedVersion, snapshot.version);
     return s;
@@ -8865,172 +9099,6 @@ async function syncIfDue(config, now = /* @__PURE__ */ new Date()) {
 // src/cli.ts
 import { readFileSync as readFileSync7 } from "node:fs";
 
-// src/classify.ts
-var DEFAULT_RUN_PATTERNS = [
-  String.raw`\b(npm|pnpm|yarn|bun)\s+(run\s+)?(test|start|dev|build|serve)\b`,
-  String.raw`\bnpx\s+\S+`,
-  String.raw`\bnode\s+\S+`,
-  String.raw`\bdeno\s+(run|test|task)\b`,
-  String.raw`\bdotnet\s+(test|run|build|watch)\b`,
-  String.raw`\bcargo\s+(test|run|build|bench)\b`,
-  String.raw`\bgo\s+(test|run|build)\b`,
-  String.raw`\b(pytest|tox|nox)\b`,
-  String.raw`\bpython[\d.]*(\.exe)?\s+(-m\s+)?\S+`,
-  String.raw`\b(make|cmake|ninja|gradle|gradlew|mvn)\b`,
-  String.raw`\bpio\s+(run|test)\b`,
-  String.raw`\b(curl|wget|grpcurl|httpie|http)\s`,
-  String.raw`\bdocker(-compose)?\s+(run|compose|start|exec)\b`,
-  String.raw`\.(exe|sh|ps1|bat|cmd)\b`
-];
-var DEFAULT_REVIEW_PATTERNS = [String.raw`\bgh\s+pr\s+create\b`];
-var REDIRECT_PATTERN = String.raw`(^|[^\d&>])>>?\s*(?!&|/dev/null\b|\$null\b|nul\b)["']?[\w.~/\\-]`;
-var DEFAULT_COMMIT_PATTERNS = [
-  String.raw`\bgit\s+(-C\s+\S+\s+)?commit\b`,
-  String.raw`\b(sed|perl)\s+(-\w+\s+)*-i`,
-  String.raw`\|\s*tee\b`,
-  String.raw`\b(Set-Content|Add-Content|Out-File)\b`
-];
-var DEFAULT_SWITCH_PATTERNS = [String.raw`\bgit\s+(-C\s+\S+\s+)?(checkout|switch)\b`, String.raw`\bgh\s+issue\s+develop\b`];
-var SELF = /ai-session-flow\.mjs|\bai-session-flow\s+(init|start|bind|focus|stage|attention|abandon|status|flush|hook|hook-flush|help|version)\b/;
-var EDIT_TOOLS = /* @__PURE__ */ new Set(["Edit", "Write", "MultiEdit", "NotebookEdit"]);
-var SHELL_TOOLS = /* @__PURE__ */ new Set(["Bash", "PowerShell"]);
-function compilePatterns(extra = {}) {
-  const compile = (list) => list.map((p) => new RegExp(p, "i"));
-  return {
-    run: compile([...DEFAULT_RUN_PATTERNS, ...extra.run ?? []]),
-    review: compile([...DEFAULT_REVIEW_PATTERNS, ...extra.review ?? []]),
-    commit: compile(DEFAULT_COMMIT_PATTERNS),
-    redirect: new RegExp(REDIRECT_PATTERN, "i"),
-    switch: compile(DEFAULT_SWITCH_PATTERNS)
-  };
-}
-function leadingCd(command) {
-  const m = /^\s*(?:cd|Set-Location|pushd)\s+("([^"]+)"|'([^']+)'|(\S+))\s*(?:&&|;)/i.exec(command);
-  const dir = m?.[2] ?? m?.[3] ?? m?.[4];
-  if (!dir) return void 0;
-  return process.platform === "win32" ? dir.replace(/^\/([a-zA-Z])(\/|$)/, (_, d) => `${d.toUpperCase()}:/`) : dir;
-}
-var LAUNCHER = /(?:\b(?:ba|z|da|k)?sh(?:\.exe)?\s+(?:-\w+\s+)*-c|\bcmd(?:\.exe)?\s+\/[ck]|\b(?:pwsh|powershell)(?:\.exe)?\s+(?:-\w+\s+)*-(?:c|command)|\bssh\s+(?:-\S+\s+)*\S+)\s*$/i;
-var HEREDOC = /(?<![<\w\d)])<<(?!<)-?\s*(?:\\|(['"]))?([A-Za-z_][\w.-]*)\1?/g;
-function maskQuoted(command, shell = "posix") {
-  const esc = shell === "powershell" ? "`" : "\\";
-  const lines = command.split(/\r?\n/);
-  const out = [];
-  let line = "";
-  let i = 0;
-  let row = 0;
-  let text = lines[0] ?? "";
-  const ends = [];
-  let hereString;
-  const nextLine = () => {
-    out.push(line);
-    line = "";
-    row += 1;
-    if (row >= lines.length) return false;
-    while (ends.length && row < lines.length) {
-      const end = ends[0];
-      const l = end.tabs ? lines[row].replace(/^\t+/, "") : lines[row];
-      if (l.trim() === end.word) ends.shift();
-      row += 1;
-    }
-    if (hereString) {
-      while (row < lines.length && !lines[row].startsWith(hereString)) row += 1;
-      line += lines[row]?.slice(0, 2) ?? "";
-      text = lines[row]?.slice(2) ?? "";
-      hereString = void 0;
-      i = 0;
-      return row < lines.length;
-    }
-    if (row >= lines.length) return false;
-    text = lines[row];
-    i = 0;
-    return true;
-  };
-  for (; ; ) {
-    if (i >= text.length) {
-      if (!nextLine()) break;
-      continue;
-    }
-    const c = text[i];
-    if (c === esc) {
-      line += text.slice(i, i + 2);
-      i += 2;
-      continue;
-    }
-    if (c === "#" && (i === 0 || /\s/.test(text[i - 1]))) {
-      i = text.length;
-      continue;
-    }
-    if (c === "@" && (text[i + 1] === "'" || text[i + 1] === '"') && text.slice(i + 2).trim() === "") {
-      line += `@${text[i + 1]}`;
-      hereString = `${text[i + 1]}@`;
-      i = text.length;
-      continue;
-    }
-    if (c === "'" || c === '"') {
-      let content = "";
-      let j = i + 1;
-      let closed = false;
-      for (; ; ) {
-        if (j >= text.length) {
-          if (row + 1 >= lines.length) break;
-          row += 1;
-          text = lines[row];
-          content += "\n";
-          j = 0;
-          continue;
-        }
-        const d = text[j];
-        if (c === '"' && d === esc && j + 1 < text.length) {
-          content += text.slice(j, j + 2);
-          j += 2;
-          continue;
-        }
-        if (d === c) {
-          closed = true;
-          break;
-        }
-        content += d;
-        j += 1;
-      }
-      const inner = LAUNCHER.test(line) ? maskQuoted(content, /cmd|pwsh|powershell/i.test(line.slice(-40)) ? "powershell" : "posix") : "Q";
-      line += `${c}${inner}${closed ? c : ""}`;
-      i = j + 1;
-      continue;
-    }
-    if (c === "<") {
-      HEREDOC.lastIndex = i;
-      const m = HEREDOC.exec(text);
-      if (m && m.index === i && !/\$\(\([^)]*$/.test(line)) {
-        ends.push({ word: m[2], tabs: text.slice(i + 2, i + 3) === "-" });
-        line += m[0].replace(/['"\\]/g, "");
-        i += m[0].length;
-        continue;
-      }
-    }
-    line += c;
-    i += 1;
-  }
-  return out.join("\n");
-}
-function classifyTool(toolName, input, patterns) {
-  if (!input) return [];
-  if (EDIT_TOOLS.has(toolName)) {
-    const path = input.file_path ?? input.notebook_path;
-    return typeof path === "string" ? [{ kind: "edit", path }] : [];
-  }
-  if (!SHELL_TOOLS.has(toolName)) return [];
-  const command = input.command;
-  if (typeof command !== "string" || SELF.test(command)) return [];
-  const cwd = leadingCd(command);
-  const effects = [];
-  if (patterns.switch.some((r) => r.test(command))) effects.push({ kind: "switch", cwd });
-  if (patterns.commit.some((r) => r.test(command)) || patterns.redirect.test(maskQuoted(command, toolName === "PowerShell" ? "powershell" : "posix"))) effects.push({ kind: "edit", path: cwd ?? "" });
-  if (patterns.run.some((r) => r.test(command))) effects.push({ kind: "run", command, cwd });
-  if (patterns.review.some((r) => r.test(command))) effects.push({ kind: "review", command, cwd });
-  return effects;
-}
-
 // src/hooks.ts
 import { readFileSync as readFileSync6 } from "node:fs";
 var AGENT = "claude-code";
@@ -9107,7 +9175,7 @@ function applyEvent(s, config, input, now) {
         const where = effect.kind === "edit" ? effect.path || shellCwd : effect.cwd ?? shellCwd;
         const git = gitInfo(where);
         const key = applyEffect(s, config, effect, git, now);
-        if (effect.kind === "review") queueLink(s, config, key, effect.command, toolStdout(input.tool_response), git, where, now);
+        if (effect.kind === "review") queueLink(s, config, key, effect.command, toolStdout(input.tool_response), git, now, input.tool_name === "PowerShell" ? "powershell" : "posix");
       }
       return;
     }

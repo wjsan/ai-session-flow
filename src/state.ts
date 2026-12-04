@@ -14,6 +14,7 @@ import {
 import { homedir, hostname } from "node:os";
 import { join } from "node:path";
 import type { Attention, ProgressStage } from "./stages.js";
+import type { LinkRequest } from "./link.js";
 
 export interface IssueState {
   max: ProgressStage | "abandoned";
@@ -32,10 +33,11 @@ export interface IssueState {
   /** Card update waiting to be published (spec §8): events, and the last request/report of the turn. */
   card?: { events: string[]; request?: string; report?: string; notify?: boolean; immediate?: boolean; at: string };
   /**
-   * A pull request to link to the issue (`link.pull_request`), queued by the hook after `gh pr create`:
-   * its URL from the command's output, else the repository and branch it ran on. The flusher tries once.
+   * Pull requests to link to the issue (`link.pull_request`), queued by the hook after each `gh pr create`:
+   * the URL from the command's output, else the repository and branch it ran on. One entry per pull
+   * request (see linkKey); the flusher claims an entry and tries it once.
    */
-  linkPr?: { url?: string; repo?: string; branch?: string; cwd: string; at: string };
+  linkPrs?: LinkRequest[];
 }
 
 export interface SessionState {
@@ -119,6 +121,15 @@ function migrate(s: SessionState): SessionState {
   s.version ??= 0;
   s.flushedVersion ??= 0;
   s.notices ??= [];
+  for (const issue of Object.values(s.issues ?? {})) {
+    // 0.5.0-dev kept one request per issue in `linkPr`
+    const old = (issue as IssueState & { linkPr?: LinkRequest & { cwd?: string } }).linkPr;
+    if (old) {
+      const { url, repo, branch, at } = old;
+      issue.linkPrs = [...(issue.linkPrs ?? []), { url, repo, branch, at }];
+      delete (issue as { linkPr?: unknown }).linkPr;
+    }
+  }
   return s;
 }
 

@@ -120,7 +120,7 @@ function applyEvent(s: SessionState, config: Config, input: HookInput, now: Date
         const where = effect.kind === "edit" ? effect.path || shellCwd : (effect.cwd ?? shellCwd);
         const git = gitInfo(where);
         const key = applyEffect(s, config, effect, git, now);
-        if (effect.kind === "review") queueLink(s, config, key, effect.command, toolStdout(input.tool_response), git, where, now);
+        if (effect.kind === "review") queueLink(s, config, key, effect.command, toolStdout(input.tool_response), git, now, input.tool_name === "PowerShell" ? "powershell" : "posix");
       }
       return;
     }

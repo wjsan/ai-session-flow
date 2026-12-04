@@ -1,5 +1,6 @@
 import { graphql } from "./github.js";
 import type { IssueRef } from "./issue-ref.js";
+import { pickPullRequest } from "./link.js";
 
 export interface ProjectField {
   id: string;
@@ -368,27 +369,33 @@ export interface PullRequestBody {
 const PR_BODY_FIELDS = "id number url body repository { nameWithOwner }";
 
 /**
- * A pull request by number, or the most recent open one whose head is the branch
- * (the fallback when the output of `gh pr create` had no URL).
+ * A pull request by number, or the most recent open one whose head is that branch of this same
+ * repository (the fallback when the output of `gh pr create` had no URL). Pull requests from a
+ * fork's branch with the same name are skipped (pickPullRequest).
  */
 export async function findPullRequest(owner: string, repo: string, which: number | string): Promise<PullRequestBody | undefined> {
-  const data: any =
-    typeof which === "number"
-      ? await graphql(
-          `query($owner: String!, $repo: String!, $number: Int!) {
-            repository(owner: $owner, name: $repo) { pullRequest(number: $number) { ${PR_BODY_FIELDS} } }
-          }`,
-          { owner, repo, number: which },
-        )
-      : await graphql(
-          `query($owner: String!, $repo: String!, $head: String!) {
-            repository(owner: $owner, name: $repo) {
-              pullRequests(headRefName: $head, states: OPEN, first: 1, orderBy: { field: CREATED_AT, direction: DESC }) { nodes { ${PR_BODY_FIELDS} } }
-            }
-          }`,
-          { owner, repo, head: which },
-        );
-  const pr = typeof which === "number" ? data.repository?.pullRequest : data.repository?.pullRequests.nodes[0];
+  let pr: any;
+  if (typeof which === "number") {
+    const data: any = await graphql(
+      `query($owner: String!, $repo: String!, $number: Int!) {
+        repository(owner: $owner, name: $repo) { pullRequest(number: $number) { ${PR_BODY_FIELDS} } }
+      }`,
+      { owner, repo, number: which },
+    );
+    pr = data.repository?.pullRequest;
+  } else {
+    const data: any = await graphql(
+      `query($owner: String!, $repo: String!, $head: String!) {
+        repository(owner: $owner, name: $repo) {
+          pullRequests(headRefName: $head, states: OPEN, first: 10, orderBy: { field: CREATED_AT, direction: DESC }) {
+            nodes { ${PR_BODY_FIELDS} headRepository { nameWithOwner } }
+          }
+        }
+      }`,
+      { owner, repo, head: which },
+    );
+    pr = pickPullRequest(data.repository?.pullRequests.nodes ?? [], `${owner}/${repo}`);
+  }
   return pr ? { id: pr.id, repo: pr.repository.nameWithOwner, number: pr.number, url: pr.url, body: pr.body ?? "" } : undefined;
 }
 
