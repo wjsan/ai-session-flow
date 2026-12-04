@@ -109,6 +109,30 @@ test("shell writes count as edits, branch switches only bind", async () => {
   assert.deepEqual(kinds("gh issue develop 9 --checkout"), ["switch"]);
 });
 
+test("a > inside quotes or a heredoc body is not a redirection (#12)", async () => {
+  const { classifyTool, compilePatterns } = await import("../src/classify.js");
+  const p = compilePatterns();
+  const edits = (command: string) => classifyTool("Bash", { command }, p).some((e) => e.kind === "edit");
+  // seen in a refinement session that only read files
+  assert.equal(edits(`node -e 'const l = lines.map(l=>JSON.parse(l))'`), false);
+  assert.equal(edits(`gh pr list --jq '.[] | "\\(.headRefName)->\\(.baseRefName)"'`), false);
+  assert.equal(edits(`python -c "print(1 > 0)"`), false);
+  assert.equal(edits(`node -e "console.log(\\"a > b\\")"`), false);
+  assert.equal(edits("cat <<'EOF'\nif a > b then\nEOF"), false);
+  assert.equal(edits("cat <<EOF | node -\nx => y\nEOF\nls"), false);
+  // real writes still count
+  assert.equal(edits("echo x > out.txt"), true);
+  assert.equal(edits(`echo "x" > "out file.txt"`), true);
+  assert.equal(edits("npm test >> log.txt"), true);
+  assert.equal(edits("cat <<EOF > file.txt\nhello\nEOF"), true);
+  assert.equal(edits(`node -e 'x=>y' > out.json`), true);
+  // as before: no file
+  assert.equal(edits("ls 2>&1"), false);
+  assert.equal(edits(`echo "a > b" > /dev/null`), false);
+  assert.equal(edits("Get-ChildItem > $null"), false);
+  assert.equal(edits("dir > nul"), false);
+});
+
 test("issueInPrompt finds the issue the person names", async () => {
   const { issueInPrompt } = await import("../src/local.js");
   const config = parseConfig("project: { owner: acme, number: 1 }", "x.yml");

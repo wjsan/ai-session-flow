@@ -15,6 +15,8 @@ export interface ClassifyPatterns {
   run: RegExp[];
   review: RegExp[];
   commit: RegExp[];
+  /** REDIRECT_PATTERN, tested on the masked command. */
+  redirect: RegExp;
   switch: RegExp[];
 }
 
@@ -37,11 +39,15 @@ export const DEFAULT_RUN_PATTERNS = [
 
 export const DEFAULT_REVIEW_PATTERNS = [String.raw`\bgh\s+pr\s+create\b`];
 
-/** Code changed through the shell: a commit, or files written by commands. */
+/**
+ * Redirection to a file (not 2>&1, not /dev/null or $null). Tested on the command with quoted
+ * strings and heredoc bodies masked (see maskQuoted): `node -e 'x=>y'` writes nothing.
+ */
+export const REDIRECT_PATTERN = String.raw`(^|[^\d&>])>>?\s*(?!&|/dev/null\b|\$null\b|nul\b)["']?[\w.~/\\-]`;
+
+/** Code changed through the shell: a commit, or files written by commands (besides REDIRECT_PATTERN). */
 export const DEFAULT_COMMIT_PATTERNS = [
   String.raw`\bgit\s+(-C\s+\S+\s+)?commit\b`,
-  // redirection to a file (not 2>&1, not /dev/null or $null)
-  String.raw`(^|[^\d&>])>>?\s*(?!&|/dev/null\b|\$null\b|nul\b)["']?[\w.~/\\-]`,
   String.raw`\b(sed|perl)\s+(-\w+\s+)*-i`,
   String.raw`\|\s*tee\b`,
   String.raw`\b(Set-Content|Add-Content|Out-File)\b`,
@@ -62,6 +68,7 @@ export function compilePatterns(extra: { run?: string[]; review?: string[] } = {
     run: compile([...DEFAULT_RUN_PATTERNS, ...(extra.run ?? [])]),
     review: compile([...DEFAULT_REVIEW_PATTERNS, ...(extra.review ?? [])]),
     commit: compile(DEFAULT_COMMIT_PATTERNS),
+    redirect: new RegExp(REDIRECT_PATTERN, "i"),
     switch: compile(DEFAULT_SWITCH_PATTERNS),
   };
 }
@@ -72,6 +79,25 @@ export function leadingCd(command: string): string | undefined {
   const dir = m?.[2] ?? m?.[3] ?? m?.[4];
   if (!dir) return undefined;
   return process.platform === "win32" ? dir.replace(/^\/([a-zA-Z])(\/|$)/, (_, d: string) => `${d.toUpperCase()}:/`) : dir;
+}
+
+/**
+ * The command as the shell sees its operators: heredoc bodies dropped and the content of each
+ * quoted string replaced by Q (the quotes stay, so `> "out file.txt"` is still a redirection).
+ */
+export function maskQuoted(command: string): string {
+  const kept: string[] = [];
+  let end: string | undefined;
+  for (const line of command.split(/\r?\n/)) {
+    if (end !== undefined) {
+      if (line.trim() === end) end = undefined;
+      continue;
+    }
+    const heredoc = /<<-?\s*(['"]?)([\w.-]+)\1/.exec(line);
+    if (heredoc) end = heredoc[2];
+    kept.push(line);
+  }
+  return kept.join("\n").replace(/'[^']*'|"(?:[^"\\]|\\.)*"/g, (q) => `${q[0]}Q${q[0]}`);
 }
 
 export function classifyTool(toolName: string, input: Record<string, unknown> | undefined, patterns: ClassifyPatterns): ToolEffect[] {
@@ -87,7 +113,7 @@ export function classifyTool(toolName: string, input: Record<string, unknown> | 
   const effects: ToolEffect[] = [];
   // in the order a pipeline would usually run: commit, run, then open the pull request
   if (patterns.switch.some((r) => r.test(command))) effects.push({ kind: "switch", cwd });
-  if (patterns.commit.some((r) => r.test(command))) effects.push({ kind: "edit", path: cwd ?? "" });
+  if (patterns.commit.some((r) => r.test(command)) || patterns.redirect.test(maskQuoted(command))) effects.push({ kind: "edit", path: cwd ?? "" });
   if (patterns.run.some((r) => r.test(command))) effects.push({ kind: "run", command, cwd });
   if (patterns.review.some((r) => r.test(command))) effects.push({ kind: "review", command, cwd });
   return effects;

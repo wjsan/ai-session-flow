@@ -8766,10 +8766,9 @@ var DEFAULT_RUN_PATTERNS = [
   String.raw`\.(exe|sh|ps1|bat|cmd)\b`
 ];
 var DEFAULT_REVIEW_PATTERNS = [String.raw`\bgh\s+pr\s+create\b`];
+var REDIRECT_PATTERN = String.raw`(^|[^\d&>])>>?\s*(?!&|/dev/null\b|\$null\b|nul\b)["']?[\w.~/\\-]`;
 var DEFAULT_COMMIT_PATTERNS = [
   String.raw`\bgit\s+(-C\s+\S+\s+)?commit\b`,
-  // redirection to a file (not 2>&1, not /dev/null or $null)
-  String.raw`(^|[^\d&>])>>?\s*(?!&|/dev/null\b|\$null\b|nul\b)["']?[\w.~/\\-]`,
   String.raw`\b(sed|perl)\s+(-\w+\s+)*-i`,
   String.raw`\|\s*tee\b`,
   String.raw`\b(Set-Content|Add-Content|Out-File)\b`
@@ -8784,6 +8783,7 @@ function compilePatterns(extra = {}) {
     run: compile([...DEFAULT_RUN_PATTERNS, ...extra.run ?? []]),
     review: compile([...DEFAULT_REVIEW_PATTERNS, ...extra.review ?? []]),
     commit: compile(DEFAULT_COMMIT_PATTERNS),
+    redirect: new RegExp(REDIRECT_PATTERN, "i"),
     switch: compile(DEFAULT_SWITCH_PATTERNS)
   };
 }
@@ -8792,6 +8792,20 @@ function leadingCd(command) {
   const dir = m?.[2] ?? m?.[3] ?? m?.[4];
   if (!dir) return void 0;
   return process.platform === "win32" ? dir.replace(/^\/([a-zA-Z])(\/|$)/, (_, d) => `${d.toUpperCase()}:/`) : dir;
+}
+function maskQuoted(command) {
+  const kept = [];
+  let end;
+  for (const line of command.split(/\r?\n/)) {
+    if (end !== void 0) {
+      if (line.trim() === end) end = void 0;
+      continue;
+    }
+    const heredoc = /<<-?\s*(['"]?)([\w.-]+)\1/.exec(line);
+    if (heredoc) end = heredoc[2];
+    kept.push(line);
+  }
+  return kept.join("\n").replace(/'[^']*'|"(?:[^"\\]|\\.)*"/g, (q) => `${q[0]}Q${q[0]}`);
 }
 function classifyTool(toolName, input, patterns) {
   if (!input) return [];
@@ -8805,7 +8819,7 @@ function classifyTool(toolName, input, patterns) {
   const cwd = leadingCd(command);
   const effects = [];
   if (patterns.switch.some((r) => r.test(command))) effects.push({ kind: "switch", cwd });
-  if (patterns.commit.some((r) => r.test(command))) effects.push({ kind: "edit", path: cwd ?? "" });
+  if (patterns.commit.some((r) => r.test(command)) || patterns.redirect.test(maskQuoted(command))) effects.push({ kind: "edit", path: cwd ?? "" });
   if (patterns.run.some((r) => r.test(command))) effects.push({ kind: "run", command, cwd });
   if (patterns.review.some((r) => r.test(command))) effects.push({ kind: "review", command, cwd });
   return effects;
