@@ -9,7 +9,8 @@ import { findAgentPid, listProcesses } from "./agent-process.js";
 import { flushLoop, flushOnce } from "./flush.js";
 import { syncIfDue } from "./sync.js";
 import { gitInfo } from "./git.js";
-import { applyEffect, issueInPrompt, queueCard, requestBind, setAttention, touch, usable } from "./local.js";
+import { applyEffect, issueInPrompt, queueCard, queueLink, requestBind, setAttention, touch, usable } from "./local.js";
+import { toolStdout } from "./link.js";
 import { oneLine, parseBindMarkers, summarize } from "./card.js";
 import { loadSession, newSession, updateSession, type SessionState } from "./state.js";
 import { readFileSync } from "node:fs";
@@ -21,6 +22,8 @@ export interface HookInput {
   source?: string;
   tool_name?: string;
   tool_input?: Record<string, unknown>;
+  /** PostToolUse: what the tool returned (for shell tools, an object with stdout). */
+  tool_response?: unknown;
   notification_type?: string;
   reason?: string;
   last_assistant_message?: string;
@@ -115,7 +118,9 @@ function applyEvent(s: SessionState, config: Config, input: HookInput, now: Date
       const shellCwd = input.cwd ?? s.cwd;
       for (const effect of classifyTool(input.tool_name ?? "", input.tool_input, compilePatterns(config.classify))) {
         const where = effect.kind === "edit" ? effect.path || shellCwd : (effect.cwd ?? shellCwd);
-        applyEffect(s, config, effect, gitInfo(where), now);
+        const git = gitInfo(where);
+        const key = applyEffect(s, config, effect, git, now);
+        if (effect.kind === "review") queueLink(s, config, key, effect.command, toolStdout(input.tool_response), git, where, now);
       }
       return;
     }

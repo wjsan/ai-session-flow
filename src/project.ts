@@ -355,3 +355,43 @@ export async function addCommentUrl(subjectId: string, body: string): Promise<st
   );
   return data.addComment.commentEdge.node.url;
 }
+
+export interface PullRequestBody {
+  id: string;
+  /** owner/repo of the pull request. */
+  repo: string;
+  number: number;
+  url: string;
+  body: string;
+}
+
+const PR_BODY_FIELDS = "id number url body repository { nameWithOwner }";
+
+/**
+ * A pull request by number, or the most recent open one whose head is the branch
+ * (the fallback when the output of `gh pr create` had no URL).
+ */
+export async function findPullRequest(owner: string, repo: string, which: number | string): Promise<PullRequestBody | undefined> {
+  const data: any =
+    typeof which === "number"
+      ? await graphql(
+          `query($owner: String!, $repo: String!, $number: Int!) {
+            repository(owner: $owner, name: $repo) { pullRequest(number: $number) { ${PR_BODY_FIELDS} } }
+          }`,
+          { owner, repo, number: which },
+        )
+      : await graphql(
+          `query($owner: String!, $repo: String!, $head: String!) {
+            repository(owner: $owner, name: $repo) {
+              pullRequests(headRefName: $head, states: OPEN, first: 1, orderBy: { field: CREATED_AT, direction: DESC }) { nodes { ${PR_BODY_FIELDS} } }
+            }
+          }`,
+          { owner, repo, head: which },
+        );
+  const pr = typeof which === "number" ? data.repository?.pullRequest : data.repository?.pullRequests.nodes[0];
+  return pr ? { id: pr.id, repo: pr.repository.nameWithOwner, number: pr.number, url: pr.url, body: pr.body ?? "" } : undefined;
+}
+
+export async function updatePullRequestBody(id: string, body: string): Promise<void> {
+  await graphql(`mutation($id: ID!, $b: String!) { updatePullRequest(input: { pullRequestId: $id, body: $b }) { clientMutationId } }`, { id, b: body });
+}

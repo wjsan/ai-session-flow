@@ -31,6 +31,11 @@ export interface IssueState {
   root?: string;
   /** Card update waiting to be published (spec §8): events, and the last request/report of the turn. */
   card?: { events: string[]; request?: string; report?: string; notify?: boolean; immediate?: boolean; at: string };
+  /**
+   * A pull request to link to the issue (`link.pull_request`), queued by the hook after `gh pr create`:
+   * its URL from the command's output, else the repository and branch it ran on. The flusher tries once.
+   */
+  linkPr?: { url?: string; repo?: string; branch?: string; cwd: string; at: string };
 }
 
 export interface SessionState {

@@ -7,8 +7,20 @@ import { join } from "node:path";
 import { loadConfig, parseConfig, type Config } from "./config.js";
 import { parseIssueRef } from "./issue-ref.js";
 import { branchLine, publishCard } from "./card.js";
-import { forwardColumn, getOrAddItem, getProject, writeFields, type FieldWrite, type FieldValues, type ProjectInfo } from "./project.js";
+import { linkedBody, parsePullRequestUrl } from "./link.js";
+import {
+  findPullRequest,
+  forwardColumn,
+  getOrAddItem,
+  getProject,
+  updatePullRequestBody,
+  writeFields,
+  type FieldWrite,
+  type FieldValues,
+  type ProjectInfo,
+} from "./project.js";
 import { isStage, stageOrder, type ProgressStage, type Stage } from "./stages.js";
+import { queueCard } from "./local.js";
 import { isAlive, loadSession, safeName, sessionKey, sessionsDir, updateSession, type IssueState, type SessionState } from "./state.js";
 
 export function sessionConfig(s: SessionState): Config {
@@ -136,6 +148,32 @@ function startEvent(config: Config, s: SessionState, stage: Stage, previous?: { 
   return text;
 }
 
+/**
+ * Links the pull request queued after `gh pr create` to the issue (D1): found from the URL the
+ * command printed, else the most recent open one of the branch it ran on. Returns the card event
+ * when the body was edited; undefined when it already mentions the issue or was not found.
+ */
+async function linkPullRequest(config: Config, key: string, request: NonNullable<IssueState["linkPr"]>): Promise<string | undefined> {
+  const mode = config.link.pullRequest;
+  if (mode === "off") return undefined;
+  const byUrl = request.url ? parsePullRequestUrl(request.url) : undefined;
+  const [owner, repo] = request.repo?.split("/") ?? [];
+  const pr = byUrl
+    ? await findPullRequest(byUrl.owner, byUrl.repo, byUrl.number)
+    : owner && repo && request.branch
+      ? await findPullRequest(owner, repo, request.branch)
+      : undefined;
+  if (!pr) {
+    if (process.env.AI_SESSION_FLOW_DEBUG) console.error(`link ${key}: no pull request found for`, request);
+    return undefined;
+  }
+  const [prOwner, prRepo] = pr.repo.split("/");
+  const body = linkedBody(mode, pr.body, { owner: prOwner, repo: prRepo }, parseIssueRef(key));
+  if (body === undefined) return undefined;
+  await updatePullRequestBody(pr.id, body);
+  return `🔗 linked PR ${pr.repo}#${pr.number}`;
+}
+
 export interface FlushResult {
   /** Issues that lost their lock (messages). */
   lost: string[];
@@ -182,6 +220,20 @@ export async function flushOnce(id: string, now = () => new Date()): Promise<Flu
       o.plan.started = undefined;
     }
   }
+  // pull requests to link (link.pull_request): one attempt each, whatever the outcome (D4)
+  const linked = new Map<string, string>();
+  for (const [key, o] of outcomes) {
+    const request = snapshot.issues[key].linkPr;
+    if (!request || o.plan.lost) continue;
+    try {
+      const event = await linkPullRequest(config, key, request);
+      if (event) linked.set(key, event);
+    } catch (e) {
+      // a convenience: never fail the flush for it
+      if (process.env.AI_SESSION_FLOW_DEBUG) console.error(`link ${key}:`, e);
+    }
+  }
+
   // the card (spec §8): when the turn is over (the report is the agent's last reply),
   // when a session took the issue, or when it was released
   const published = new Map<string, string>();
@@ -203,12 +255,13 @@ export async function flushOnce(id: string, now = () => new Date()): Promise<Flu
         branch: branchLine(config, ref, issue.root, snapshot.machine),
         request: card?.request,
         report: card?.report,
-        events: [...(o.plan.started ? [o.plan.started] : []), ...(card?.events ?? [])],
+        events: [...(o.plan.started ? [o.plan.started] : []), ...(card?.events ?? []), ...(linked.has(key) ? [linked.get(key)!] : [])],
         at: now().toISOString(),
       },
       { notify: card?.notify },
     );
     if (card) published.set(key, card.at);
+    linked.delete(key); // told on this card
   }
 
   const lost: string[] = [];
@@ -222,6 +275,7 @@ export async function flushOnce(id: string, now = () => new Date()): Promise<Flu
       if (o.plan.lost) {
         issue.lost = true;
         issue.bind = undefined;
+        issue.linkPr = undefined;
         issue.active = [];
         s.notices.push(o.plan.lost);
         lost.push(o.plan.lost);
@@ -242,7 +296,11 @@ export async function flushOnce(id: string, now = () => new Date()): Promise<Flu
       }
       // a newer card update queued meanwhile stays queued
       if (issue.card && published.get(key) === issue.card.at) issue.card = undefined;
+      // the same for a link: a newer `gh pr create` stays queued
+      if (issue.linkPr && issue.linkPr.at === snapshot.issues[key].linkPr?.at) issue.linkPr = undefined;
     }
+    // a link made mid-turn goes to the card published at the end of the turn
+    for (const [key, event] of linked) queueCard(s, key, { events: [event] }, now());
     if (!retryAt) s.attentionImmediate = false;
     s.flushedVersion = Math.max(s.flushedVersion, snapshot.version);
     return s;

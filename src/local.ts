@@ -6,6 +6,7 @@ import type { Config } from "./config.js";
 import type { ToolEffect } from "./classify.js";
 import type { GitInfo } from "./git.js";
 import { formatRef, issueFromBranch } from "./issue-ref.js";
+import { createsPullRequest, pullRequestUrl } from "./link.js";
 import { endStage, enterStage, stageOrder, type Attention, type ProgressStage } from "./stages.js";
 import type { IssueState, SessionState } from "./state.js";
 
@@ -125,6 +126,33 @@ export function applyEffect(s: SessionState, config: Config, effect: ToolEffect,
   // the shown stage advanced: the card tells it at the end of the turn
   if (from !== issue.max && !issue.bind) queueCard(s, key, { events: [`${config.stages[from]} → ${config.stages[issue.max]}`] }, now);
   return key;
+}
+
+/**
+ * After `gh pr create` (only the built-in pattern, D3), queues the pull request to be linked to
+ * the issue the review effect went to (D2). No network: the flusher finds the pull request.
+ */
+export function queueLink(
+  s: SessionState,
+  config: Config,
+  key: string | undefined,
+  command: string,
+  stdout: string | undefined,
+  git: GitInfo | undefined,
+  cwd: string,
+  now: Date,
+): boolean {
+  const issue = key ? s.issues[key] : undefined;
+  if (config.link.pullRequest === "off" || !usable(issue) || !createsPullRequest(command)) return false;
+  issue.linkPr = {
+    url: pullRequestUrl(stdout),
+    repo: git?.owner && git.repo ? `${git.owner}/${git.repo}` : undefined,
+    branch: git?.branch,
+    cwd,
+    at: now.toISOString(),
+  };
+  touch(s, now);
+  return true;
 }
 
 /** Queues a card update for the flusher. Returns false if the session cannot write to the issue. */

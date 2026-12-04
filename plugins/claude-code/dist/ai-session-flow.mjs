@@ -7370,6 +7370,84 @@ import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 
+// src/issue-ref.ts
+function formatRef(ref) {
+  return `${ref.owner}/${ref.repo}#${ref.number}`;
+}
+function parseRemoteUrl(url) {
+  const m = /github\.com[:/]([^/]+)\/([^/]+?)(?:\.git)?\/?$/.exec(url.trim());
+  return m ? { owner: m[1], repo: m[2] } : void 0;
+}
+function parseIssueRef(text, here2) {
+  const value = text.trim();
+  let m = /^https:\/\/github\.com\/([^/]+)\/([^/]+)\/issues\/(\d+)/.exec(value);
+  if (m) return { owner: m[1], repo: m[2], number: Number(m[3]) };
+  m = /^([^/#\s]+)\/([^/#\s]+)#(\d+)$/.exec(value);
+  if (m) return { owner: m[1], repo: m[2], number: Number(m[3]) };
+  m = /^([^/#\s]+)#(\d+)$/.exec(value);
+  if (m) {
+    if (!here2) throw new Error(`"${value}": cannot tell the owner outside a GitHub repository; use owner/repo#N.`);
+    return { owner: here2.owner, repo: m[1], number: Number(m[2]) };
+  }
+  m = /^#?(\d+)$/.exec(value);
+  if (m) {
+    if (!here2) throw new Error(`"${value}": not inside a GitHub repository; use owner/repo#N.`);
+    return { owner: here2.owner, repo: here2.repo, number: Number(m[1]) };
+  }
+  throw new Error(`"${value}" is not an issue reference (owner/repo#N, #N or an issue URL).`);
+}
+function issueFromBranch(branch, pattern) {
+  const m = new RegExp(pattern).exec(branch);
+  return m?.[1] ? Number(m[1]) : void 0;
+}
+
+// src/link.ts
+var LINK_MODES = ["off", "refs", "closes"];
+function createsPullRequest(command) {
+  return /\bgh\s+pr\s+create\b/i.test(command);
+}
+function toolStdout(response) {
+  if (typeof response === "string") return response;
+  if (response && typeof response === "object") {
+    const out = response.stdout ?? response.output;
+    if (typeof out === "string") return out;
+  }
+  return void 0;
+}
+function pullRequestUrl(text) {
+  if (!text) return void 0;
+  const all = [...text.matchAll(/https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/\d+/g)];
+  return all.at(-1)?.[0];
+}
+function parsePullRequestUrl(url) {
+  const m = /github\.com\/([\w.-]+)\/([\w.-]+)\/pull\/(\d+)/.exec(url);
+  return m ? { owner: m[1], repo: m[2], number: Number(m[3]) } : void 0;
+}
+function escape(text) {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+function mentionsIssue(body, prRepo, issue) {
+  if (!body) return false;
+  const owner = escape(issue.owner);
+  const repo = escape(issue.repo);
+  const n = issue.number;
+  if (new RegExp(`(?<![\\w.-])${owner}/${repo}#${n}(?!\\d)`, "i").test(body)) return true;
+  if (new RegExp(`github\\.com/${owner}/${repo}/issues/${n}(?!\\d)`, "i").test(body)) return true;
+  const sameRepo = prRepo.owner.toLowerCase() === issue.owner.toLowerCase() && prRepo.repo.toLowerCase() === issue.repo.toLowerCase();
+  return sameRepo && new RegExp(`(?<![\\w/#.-])#${n}(?!\\d)`).test(body);
+}
+function linkLine(mode, issue) {
+  return `${mode === "closes" ? "Closes" : "Refs"} ${formatRef(issue)}`;
+}
+function linkedBody(mode, body, prRepo, issue) {
+  if (mode === "off" || mentionsIssue(body, prRepo, issue)) return void 0;
+  const line = linkLine(mode, issue);
+  const text = (body ?? "").trimEnd();
+  return text ? `${text}
+
+${line}` : line;
+}
+
 // src/stages.ts
 var STAGES = [
   "planning",
@@ -7481,6 +7559,10 @@ function parseConfig(text, path) {
   if (ready === "release-after-merge" && (!raw.validation?.release?.repo || !raw.validation?.release?.tag)) {
     throw new ConfigError(`${path}: validation.release.repo and validation.release.tag are required for release-after-merge.`);
   }
+  const pullRequest = raw.link?.pull_request === false ? "off" : raw.link?.pull_request ?? "off";
+  if (!LINK_MODES.includes(pullRequest)) {
+    throw new ConfigError(`${path}: link.pull_request must be "off", "refs" or "closes".`);
+  }
   return {
     path,
     project: { owner, number },
@@ -7506,44 +7588,14 @@ function parseConfig(text, path) {
     classify: {
       run: Array.isArray(raw.classify?.run) ? raw.classify.run.map(String) : [],
       review: Array.isArray(raw.classify?.review) ? raw.classify.review.map(String) : []
-    }
+    },
+    link: { pullRequest }
   };
 }
 
 // src/flush.ts
 import { closeSync as closeSync2, openSync as openSync2, readFileSync as readFileSync4, unlinkSync as unlinkSync2, writeFileSync as writeFileSync2 } from "node:fs";
 import { join as join4 } from "node:path";
-
-// src/issue-ref.ts
-function formatRef(ref) {
-  return `${ref.owner}/${ref.repo}#${ref.number}`;
-}
-function parseRemoteUrl(url) {
-  const m = /github\.com[:/]([^/]+)\/([^/]+?)(?:\.git)?\/?$/.exec(url.trim());
-  return m ? { owner: m[1], repo: m[2] } : void 0;
-}
-function parseIssueRef(text, here2) {
-  const value = text.trim();
-  let m = /^https:\/\/github\.com\/([^/]+)\/([^/]+)\/issues\/(\d+)/.exec(value);
-  if (m) return { owner: m[1], repo: m[2], number: Number(m[3]) };
-  m = /^([^/#\s]+)\/([^/#\s]+)#(\d+)$/.exec(value);
-  if (m) return { owner: m[1], repo: m[2], number: Number(m[3]) };
-  m = /^([^/#\s]+)#(\d+)$/.exec(value);
-  if (m) {
-    if (!here2) throw new Error(`"${value}": cannot tell the owner outside a GitHub repository; use owner/repo#N.`);
-    return { owner: here2.owner, repo: m[1], number: Number(m[2]) };
-  }
-  m = /^#?(\d+)$/.exec(value);
-  if (m) {
-    if (!here2) throw new Error(`"${value}": not inside a GitHub repository; use owner/repo#N.`);
-    return { owner: here2.owner, repo: here2.repo, number: Number(m[1]) };
-  }
-  throw new Error(`"${value}" is not an issue reference (owner/repo#N, #N or an issue URL).`);
-}
-function issueFromBranch(branch, pattern) {
-  const m = new RegExp(pattern).exec(branch);
-  return m?.[1] ? Number(m[1]) : void 0;
-}
 
 // src/card.ts
 import { execFileSync as execFileSync2 } from "node:child_process";
@@ -7985,6 +8037,162 @@ async function latestReleases(repo, count = 30) {
   );
   return (data.repository?.releases.nodes ?? []).filter((r) => !r.isDraft && r.publishedAt).map((r) => ({ tagName: r.tagName, publishedAt: r.publishedAt }));
 }
+var PR_BODY_FIELDS = "id number url body repository { nameWithOwner }";
+async function findPullRequest(owner, repo, which) {
+  const data = typeof which === "number" ? await graphql(
+    `query($owner: String!, $repo: String!, $number: Int!) {
+            repository(owner: $owner, name: $repo) { pullRequest(number: $number) { ${PR_BODY_FIELDS} } }
+          }`,
+    { owner, repo, number: which }
+  ) : await graphql(
+    `query($owner: String!, $repo: String!, $head: String!) {
+            repository(owner: $owner, name: $repo) {
+              pullRequests(headRefName: $head, states: OPEN, first: 1, orderBy: { field: CREATED_AT, direction: DESC }) { nodes { ${PR_BODY_FIELDS} } }
+            }
+          }`,
+    { owner, repo, head: which }
+  );
+  const pr = typeof which === "number" ? data.repository?.pullRequest : data.repository?.pullRequests.nodes[0];
+  return pr ? { id: pr.id, repo: pr.repository.nameWithOwner, number: pr.number, url: pr.url, body: pr.body ?? "" } : void 0;
+}
+async function updatePullRequestBody(id, body) {
+  await graphql(`mutation($id: ID!, $b: String!) { updatePullRequest(input: { pullRequestId: $id, body: $b }) { clientMutationId } }`, { id, b: body });
+}
+
+// src/local.ts
+function touch(s, now) {
+  s.lastActivity = now.toISOString();
+  s.version += 1;
+}
+function setAttention(s, value, now, immediate = false) {
+  if (s.attention !== value) {
+    s.attention = value;
+    s.attentionChangedAt = now.toISOString();
+  }
+  if (immediate) s.attentionImmediate = true;
+  touch(s, now);
+}
+function usable(issue) {
+  return !!issue && !issue.lost && issue.max !== "abandoned";
+}
+function requestBind(s, key, opts, now) {
+  const current = s.issues[key];
+  if (usable(current) && !opts.force) {
+    s.focus ??= key;
+    touch(s, now);
+    return;
+  }
+  s.issues[key] = {
+    max: "planning",
+    active: ["planning"],
+    bind: opts,
+    itemId: current?.itemId,
+    issueId: current?.issueId
+  };
+  s.focus ??= key;
+  queueCard(s, key, {}, now);
+}
+function applyStage(s, key, stage2, now, end = false, names) {
+  const issue = s.issues[key];
+  if (!issue) throw new Error(`${key} is not bound to this session.`);
+  if (!usable(issue)) throw new Error(`${key} was abandoned or taken over by another session; bind it again to resume.`);
+  const from = issue.max;
+  const progress = end ? endStage({ max: issue.max, active: issue.active }, stage2) : enterStage({ max: issue.max, active: issue.active }, stage2);
+  issue.max = progress.max;
+  issue.active = progress.active;
+  touch(s, now);
+  if (from !== issue.max && !issue.bind) queueCard(s, key, { events: [`${names?.[from] ?? from} \u2192 ${names?.[issue.max] ?? issue.max}`] }, now);
+}
+function requestRelease(s, key, now) {
+  const issue = s.issues[key];
+  if (!usable(issue)) throw new Error(`${key} is not held by this session.`);
+  issue.release = true;
+  queueCard(s, key, { events: [`session \`${s.agent}:${s.machine}:${s.id}\` abandoned the issue`] }, now);
+  issue.max = "abandoned";
+  issue.active = [];
+  if (s.focus === key) s.focus = void 0;
+  touch(s, now);
+}
+function issueForGit(s, config, git, now) {
+  if (git?.branch && git.owner && git.repo) {
+    const number = issueFromBranch(git.branch, config.branchPattern);
+    if (number && tracksRepo(config, git.owner, git.repo)) {
+      const key = formatRef({ owner: git.owner, repo: git.repo, number });
+      const issue = s.issues[key];
+      if (!issue) requestBind(s, key, { force: false, comment: true }, now);
+      if (!issue || usable(issue)) {
+        s.issues[key].root = git.root;
+        return key;
+      }
+    }
+  }
+  return s.focus && usable(s.issues[s.focus]) ? s.focus : void 0;
+}
+function tracksRepo(config, owner, repo) {
+  if (config.repos) return config.repos.some((r) => r.toLowerCase() === `${owner}/${repo}`.toLowerCase());
+  return owner.toLowerCase() === config.project.owner.toLowerCase();
+}
+function stageForEffect(issue, effect) {
+  if (effect.kind === "switch") return void 0;
+  if (effect.kind === "edit") return "implementation";
+  if (effect.kind === "review") return "review";
+  const max = issue.max === "abandoned" ? "planning" : issue.max;
+  if (stageOrder(max) >= stageOrder("review")) return void 0;
+  const changedCode = stageOrder(max) >= stageOrder("implementation") || issue.active.includes("implementation");
+  return changedCode ? "testing" : "experimentation";
+}
+function applyEffect(s, config, effect, git, now) {
+  if (effect.kind === "edit" && !git) return void 0;
+  const key = issueForGit(s, config, git, now);
+  if (!key) return void 0;
+  const issue = s.issues[key];
+  const stage2 = stageForEffect(issue, effect);
+  if (!stage2) return key;
+  const before = `${issue.max}|${issue.active.join(",")}`;
+  const from = issue.max;
+  const progress = enterStage({ max: issue.max, active: issue.active }, stage2);
+  issue.max = progress.max;
+  issue.active = progress.active;
+  if (`${issue.max}|${issue.active.join(",")}` !== before) touch(s, now);
+  if (from !== issue.max && !issue.bind) queueCard(s, key, { events: [`${config.stages[from]} \u2192 ${config.stages[issue.max]}`] }, now);
+  return key;
+}
+function queueLink(s, config, key, command, stdout, git, cwd, now) {
+  const issue = key ? s.issues[key] : void 0;
+  if (config.link.pullRequest === "off" || !usable(issue) || !createsPullRequest(command)) return false;
+  issue.linkPr = {
+    url: pullRequestUrl(stdout),
+    repo: git?.owner && git.repo ? `${git.owner}/${git.repo}` : void 0,
+    branch: git?.branch,
+    cwd,
+    at: now.toISOString()
+  };
+  touch(s, now);
+  return true;
+}
+function queueCard(s, key, u, now) {
+  const issue = s.issues[key];
+  if (!issue || issue.lost) return false;
+  const card = issue.card ?? { events: [], at: now.toISOString() };
+  card.events.push(...u.events ?? []);
+  if (u.request !== void 0) card.request = u.request;
+  if (u.report !== void 0) card.report = u.report;
+  if (u.notify) card.notify = true;
+  if (u.immediate) card.immediate = true;
+  card.at = now.toISOString();
+  issue.card = card;
+  touch(s, now);
+  return true;
+}
+function issueInPrompt(prompt, here2, config) {
+  if (!prompt) return void 0;
+  const found = [];
+  for (const m of prompt.matchAll(/github\.com\/([\w.-]+)\/([\w.-]+)\/issues\/(\d+)/g)) found.push({ owner: m[1], repo: m[2], number: Number(m[3]) });
+  for (const m of prompt.matchAll(/(?<![\w/])([\w.-]+)\/([\w.-]+)#(\d+)\b/g)) found.push({ owner: m[1], repo: m[2], number: Number(m[3]) });
+  if (here2) for (const m of prompt.matchAll(/(?<![\w/#])#(\d+)\b/g)) found.push({ ...here2, number: Number(m[1]) });
+  const first = found.find((r) => tracksRepo(config, r.owner, r.repo));
+  return first ? formatRef(first) : void 0;
+}
 
 // src/state.ts
 import { randomUUID } from "node:crypto";
@@ -8219,6 +8427,22 @@ function startEvent(config, s, stage2, previous) {
   if (previous) text += ` \u2014 took over from \`${previous.key}\` (${previous.how === "stale" ? "ended or inactive" : "forced"})`;
   return text;
 }
+async function linkPullRequest(config, key, request) {
+  const mode = config.link.pullRequest;
+  if (mode === "off") return void 0;
+  const byUrl = request.url ? parsePullRequestUrl(request.url) : void 0;
+  const [owner, repo] = request.repo?.split("/") ?? [];
+  const pr = byUrl ? await findPullRequest(byUrl.owner, byUrl.repo, byUrl.number) : owner && repo && request.branch ? await findPullRequest(owner, repo, request.branch) : void 0;
+  if (!pr) {
+    if (process.env.AI_SESSION_FLOW_DEBUG) console.error(`link ${key}: no pull request found for`, request);
+    return void 0;
+  }
+  const [prOwner, prRepo] = pr.repo.split("/");
+  const body = linkedBody(mode, pr.body, { owner: prOwner, repo: prRepo }, parseIssueRef(key));
+  if (body === void 0) return void 0;
+  await updatePullRequestBody(pr.id, body);
+  return `\u{1F517} linked PR ${pr.repo}#${pr.number}`;
+}
 var projectCache = /* @__PURE__ */ new Map();
 async function flushOnce(id, now = () => /* @__PURE__ */ new Date()) {
   const snapshot = loadSession(id);
@@ -8251,6 +8475,17 @@ async function flushOnce(id, now = () => /* @__PURE__ */ new Date()) {
       o.plan.started = void 0;
     }
   }
+  const linked = /* @__PURE__ */ new Map();
+  for (const [key, o] of outcomes) {
+    const request = snapshot.issues[key].linkPr;
+    if (!request || o.plan.lost) continue;
+    try {
+      const event = await linkPullRequest(config, key, request);
+      if (event) linked.set(key, event);
+    } catch (e) {
+      if (process.env.AI_SESSION_FLOW_DEBUG) console.error(`link ${key}:`, e);
+    }
+  }
   const published = /* @__PURE__ */ new Map();
   for (const [key, o] of outcomes) {
     const issue = snapshot.issues[key];
@@ -8268,12 +8503,13 @@ async function flushOnce(id, now = () => /* @__PURE__ */ new Date()) {
         branch: branchLine(config, ref, issue.root, snapshot.machine),
         request: card?.request,
         report: card?.report,
-        events: [...o.plan.started ? [o.plan.started] : [], ...card?.events ?? []],
+        events: [...o.plan.started ? [o.plan.started] : [], ...card?.events ?? [], ...linked.has(key) ? [linked.get(key)] : []],
         at: now().toISOString()
       },
       { notify: card?.notify }
     );
     if (card) published.set(key, card.at);
+    linked.delete(key);
   }
   const lost = [];
   updateSession(id, (s) => {
@@ -8286,6 +8522,7 @@ async function flushOnce(id, now = () => /* @__PURE__ */ new Date()) {
       if (o.plan.lost) {
         issue.lost = true;
         issue.bind = void 0;
+        issue.linkPr = void 0;
         issue.active = [];
         s.notices.push(o.plan.lost);
         lost.push(o.plan.lost);
@@ -8304,7 +8541,9 @@ async function flushOnce(id, now = () => /* @__PURE__ */ new Date()) {
         issue.release = void 0;
       }
       if (issue.card && published.get(key) === issue.card.at) issue.card = void 0;
+      if (issue.linkPr && issue.linkPr.at === snapshot.issues[key].linkPr?.at) issue.linkPr = void 0;
     }
+    for (const [key, event] of linked) queueCard(s, key, { events: [event] }, now());
     if (!retryAt) s.attentionImmediate = false;
     s.flushedVersion = Math.max(s.flushedVersion, snapshot.version);
     return s;
@@ -8381,128 +8620,6 @@ async function flushUntilClean(id) {
       await sleep(MIN_INTERVAL_MS * 2 ** failures);
     }
   }
-}
-
-// src/local.ts
-function touch(s, now) {
-  s.lastActivity = now.toISOString();
-  s.version += 1;
-}
-function setAttention(s, value, now, immediate = false) {
-  if (s.attention !== value) {
-    s.attention = value;
-    s.attentionChangedAt = now.toISOString();
-  }
-  if (immediate) s.attentionImmediate = true;
-  touch(s, now);
-}
-function usable(issue) {
-  return !!issue && !issue.lost && issue.max !== "abandoned";
-}
-function requestBind(s, key, opts, now) {
-  const current = s.issues[key];
-  if (usable(current) && !opts.force) {
-    s.focus ??= key;
-    touch(s, now);
-    return;
-  }
-  s.issues[key] = {
-    max: "planning",
-    active: ["planning"],
-    bind: opts,
-    itemId: current?.itemId,
-    issueId: current?.issueId
-  };
-  s.focus ??= key;
-  queueCard(s, key, {}, now);
-}
-function applyStage(s, key, stage2, now, end = false, names) {
-  const issue = s.issues[key];
-  if (!issue) throw new Error(`${key} is not bound to this session.`);
-  if (!usable(issue)) throw new Error(`${key} was abandoned or taken over by another session; bind it again to resume.`);
-  const from = issue.max;
-  const progress = end ? endStage({ max: issue.max, active: issue.active }, stage2) : enterStage({ max: issue.max, active: issue.active }, stage2);
-  issue.max = progress.max;
-  issue.active = progress.active;
-  touch(s, now);
-  if (from !== issue.max && !issue.bind) queueCard(s, key, { events: [`${names?.[from] ?? from} \u2192 ${names?.[issue.max] ?? issue.max}`] }, now);
-}
-function requestRelease(s, key, now) {
-  const issue = s.issues[key];
-  if (!usable(issue)) throw new Error(`${key} is not held by this session.`);
-  issue.release = true;
-  queueCard(s, key, { events: [`session \`${s.agent}:${s.machine}:${s.id}\` abandoned the issue`] }, now);
-  issue.max = "abandoned";
-  issue.active = [];
-  if (s.focus === key) s.focus = void 0;
-  touch(s, now);
-}
-function issueForGit(s, config, git, now) {
-  if (git?.branch && git.owner && git.repo) {
-    const number = issueFromBranch(git.branch, config.branchPattern);
-    if (number && tracksRepo(config, git.owner, git.repo)) {
-      const key = formatRef({ owner: git.owner, repo: git.repo, number });
-      const issue = s.issues[key];
-      if (!issue) requestBind(s, key, { force: false, comment: true }, now);
-      if (!issue || usable(issue)) {
-        s.issues[key].root = git.root;
-        return key;
-      }
-    }
-  }
-  return s.focus && usable(s.issues[s.focus]) ? s.focus : void 0;
-}
-function tracksRepo(config, owner, repo) {
-  if (config.repos) return config.repos.some((r) => r.toLowerCase() === `${owner}/${repo}`.toLowerCase());
-  return owner.toLowerCase() === config.project.owner.toLowerCase();
-}
-function stageForEffect(issue, effect) {
-  if (effect.kind === "switch") return void 0;
-  if (effect.kind === "edit") return "implementation";
-  if (effect.kind === "review") return "review";
-  const max = issue.max === "abandoned" ? "planning" : issue.max;
-  if (stageOrder(max) >= stageOrder("review")) return void 0;
-  const changedCode = stageOrder(max) >= stageOrder("implementation") || issue.active.includes("implementation");
-  return changedCode ? "testing" : "experimentation";
-}
-function applyEffect(s, config, effect, git, now) {
-  if (effect.kind === "edit" && !git) return void 0;
-  const key = issueForGit(s, config, git, now);
-  if (!key) return void 0;
-  const issue = s.issues[key];
-  const stage2 = stageForEffect(issue, effect);
-  if (!stage2) return key;
-  const before = `${issue.max}|${issue.active.join(",")}`;
-  const from = issue.max;
-  const progress = enterStage({ max: issue.max, active: issue.active }, stage2);
-  issue.max = progress.max;
-  issue.active = progress.active;
-  if (`${issue.max}|${issue.active.join(",")}` !== before) touch(s, now);
-  if (from !== issue.max && !issue.bind) queueCard(s, key, { events: [`${config.stages[from]} \u2192 ${config.stages[issue.max]}`] }, now);
-  return key;
-}
-function queueCard(s, key, u, now) {
-  const issue = s.issues[key];
-  if (!issue || issue.lost) return false;
-  const card = issue.card ?? { events: [], at: now.toISOString() };
-  card.events.push(...u.events ?? []);
-  if (u.request !== void 0) card.request = u.request;
-  if (u.report !== void 0) card.report = u.report;
-  if (u.notify) card.notify = true;
-  if (u.immediate) card.immediate = true;
-  card.at = now.toISOString();
-  issue.card = card;
-  touch(s, now);
-  return true;
-}
-function issueInPrompt(prompt, here2, config) {
-  if (!prompt) return void 0;
-  const found = [];
-  for (const m of prompt.matchAll(/github\.com\/([\w.-]+)\/([\w.-]+)\/issues\/(\d+)/g)) found.push({ owner: m[1], repo: m[2], number: Number(m[3]) });
-  for (const m of prompt.matchAll(/(?<![\w/])([\w.-]+)\/([\w.-]+)#(\d+)\b/g)) found.push({ owner: m[1], repo: m[2], number: Number(m[3]) });
-  if (here2) for (const m of prompt.matchAll(/(?<![\w/#])#(\d+)\b/g)) found.push({ ...here2, number: Number(m[1]) });
-  const first = found.find((r) => tracksRepo(config, r.owner, r.repo));
-  return first ? formatRef(first) : void 0;
 }
 
 // src/commands.ts
@@ -8988,7 +9105,9 @@ function applyEvent(s, config, input, now) {
       const shellCwd = input.cwd ?? s.cwd;
       for (const effect of classifyTool(input.tool_name ?? "", input.tool_input, compilePatterns(config.classify))) {
         const where = effect.kind === "edit" ? effect.path || shellCwd : effect.cwd ?? shellCwd;
-        applyEffect(s, config, effect, gitInfo(where), now);
+        const git = gitInfo(where);
+        const key = applyEffect(s, config, effect, git, now);
+        if (effect.kind === "review") queueLink(s, config, key, effect.command, toolStdout(input.tool_response), git, where, now);
       }
       return;
     }
