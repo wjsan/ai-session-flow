@@ -81,23 +81,124 @@ export function leadingCd(command: string): string | undefined {
   return process.platform === "win32" ? dir.replace(/^\/([a-zA-Z])(\/|$)/, (_, d: string) => `${d.toUpperCase()}:/`) : dir;
 }
 
+/** A quoted string after these is a command line of its own: its content is scanned, not masked. */
+const LAUNCHER = /(?:\b(?:ba|z|da|k)?sh(?:\.exe)?\s+(?:-\w+\s+)*-c|\bcmd(?:\.exe)?\s+\/[ck]|\b(?:pwsh|powershell)(?:\.exe)?\s+(?:-\w+\s+)*-(?:c|command)|\bssh\s+(?:-\S+\s+)*\S+)\s*$/i;
+/** Heredoc start (not `<<<`, not a shift such as `1 << 3`): optional -, then the delimiter, maybe quoted. */
+const HEREDOC = /(?<![<\w\d)])<<(?!<)-?\s*(?:\\|(['"]))?([A-Za-z_][\w.-]*)\1?/g;
+
 /**
- * The command as the shell sees its operators: heredoc bodies dropped and the content of each
- * quoted string replaced by Q (the quotes stay, so `> "out file.txt"` is still a redirection).
+ * The command as the shell sees its operators, for the redirection check: comments and heredoc
+ * (and PowerShell here-string) bodies dropped, and the content of each quoted string replaced by Q;
+ * the quotes stay, so `> "out file.txt"` is still a redirection. The content of a string passed to
+ * a shell launcher (`bash -c '…'`, `cmd /c "…"`, `pwsh -Command "…"`, `ssh host '…'`) is scanned too.
+ * A left-to-right scan, so that a quote inside a comment or an escaped quote pairs with nothing.
  */
-export function maskQuoted(command: string): string {
-  const kept: string[] = [];
-  let end: string | undefined;
-  for (const line of command.split(/\r?\n/)) {
-    if (end !== undefined) {
-      if (line.trim() === end) end = undefined;
+export function maskQuoted(command: string, shell: "posix" | "powershell" = "posix"): string {
+  // PowerShell escapes with a backtick; a backslash is just a path separator there
+  const esc = shell === "powershell" ? "`" : "\\";
+  const lines = command.split(/\r?\n/);
+  const out: string[] = [];
+  let line = "";
+  let i = 0;
+  let row = 0;
+  // the current line's text, joined with the lines that follow while inside a quote
+  let text = lines[0] ?? "";
+  const ends: { word: string; tabs: boolean }[] = [];
+  let hereString: string | undefined;
+
+  const nextLine = (): boolean => {
+    out.push(line);
+    line = "";
+    row += 1;
+    if (row >= lines.length) return false;
+    // bodies of the heredocs opened on the line just finished, then PowerShell here-strings
+    while (ends.length && row < lines.length) {
+      const end = ends[0];
+      const l = end.tabs ? lines[row].replace(/^\t+/, "") : lines[row];
+      if (l.trim() === end.word) ends.shift();
+      row += 1;
+    }
+    if (hereString) {
+      while (row < lines.length && !lines[row].startsWith(hereString)) row += 1;
+      line += lines[row]?.slice(0, 2) ?? "";
+      text = lines[row]?.slice(2) ?? "";
+      hereString = undefined;
+      i = 0;
+      return row < lines.length;
+    }
+    if (row >= lines.length) return false;
+    text = lines[row];
+    i = 0;
+    return true;
+  };
+
+  for (;;) {
+    if (i >= text.length) {
+      if (!nextLine()) break;
       continue;
     }
-    const heredoc = /<<-?\s*(['"]?)([\w.-]+)\1/.exec(line);
-    if (heredoc) end = heredoc[2];
-    kept.push(line);
+    const c = text[i];
+    if (c === esc) {
+      line += text.slice(i, i + 2);
+      i += 2;
+      continue;
+    }
+    if (c === "#" && (i === 0 || /\s/.test(text[i - 1]))) {
+      i = text.length; // comment
+      continue;
+    }
+    if ((c === "@" && (text[i + 1] === "'" || text[i + 1] === '"')) && text.slice(i + 2).trim() === "") {
+      line += `@${text[i + 1]}`;
+      hereString = `${text[i + 1]}@`;
+      i = text.length;
+      continue;
+    }
+    if (c === "'" || c === '"') {
+      // find the closing quote, possibly on a later line
+      let content = "";
+      let j = i + 1;
+      let closed = false;
+      for (;;) {
+        if (j >= text.length) {
+          if (row + 1 >= lines.length) break;
+          row += 1;
+          text = lines[row];
+          content += "\n";
+          j = 0;
+          continue;
+        }
+        const d = text[j];
+        if (c === '"' && d === esc && j + 1 < text.length) {
+          content += text.slice(j, j + 2);
+          j += 2;
+          continue;
+        }
+        if (d === c) {
+          closed = true;
+          break;
+        }
+        content += d;
+        j += 1;
+      }
+      const inner = LAUNCHER.test(line) ? maskQuoted(content, /cmd|pwsh|powershell/i.test(line.slice(-40)) ? "powershell" : "posix") : "Q";
+      line += `${c}${inner}${closed ? c : ""}`;
+      i = j + 1;
+      continue;
+    }
+    if (c === "<") {
+      HEREDOC.lastIndex = i;
+      const m = HEREDOC.exec(text);
+      if (m && m.index === i && !/\$\(\([^)]*$/.test(line)) {
+        ends.push({ word: m[2], tabs: text.slice(i + 2, i + 3) === "-" });
+        line += m[0].replace(/['"\\]/g, "");
+        i += m[0].length;
+        continue;
+      }
+    }
+    line += c;
+    i += 1;
   }
-  return kept.join("\n").replace(/'[^']*'|"(?:[^"\\]|\\.)*"/g, (q) => `${q[0]}Q${q[0]}`);
+  return out.join("\n");
 }
 
 export function classifyTool(toolName: string, input: Record<string, unknown> | undefined, patterns: ClassifyPatterns): ToolEffect[] {
@@ -113,7 +214,7 @@ export function classifyTool(toolName: string, input: Record<string, unknown> | 
   const effects: ToolEffect[] = [];
   // in the order a pipeline would usually run: commit, run, then open the pull request
   if (patterns.switch.some((r) => r.test(command))) effects.push({ kind: "switch", cwd });
-  if (patterns.commit.some((r) => r.test(command)) || patterns.redirect.test(maskQuoted(command))) effects.push({ kind: "edit", path: cwd ?? "" });
+  if (patterns.commit.some((r) => r.test(command)) || patterns.redirect.test(maskQuoted(command, toolName === "PowerShell" ? "powershell" : "posix"))) effects.push({ kind: "edit", path: cwd ?? "" });
   if (patterns.run.some((r) => r.test(command))) effects.push({ kind: "run", command, cwd });
   if (patterns.review.some((r) => r.test(command))) effects.push({ kind: "review", command, cwd });
   return effects;

@@ -8793,19 +8793,108 @@ function leadingCd(command) {
   if (!dir) return void 0;
   return process.platform === "win32" ? dir.replace(/^\/([a-zA-Z])(\/|$)/, (_, d) => `${d.toUpperCase()}:/`) : dir;
 }
-function maskQuoted(command) {
-  const kept = [];
-  let end;
-  for (const line of command.split(/\r?\n/)) {
-    if (end !== void 0) {
-      if (line.trim() === end) end = void 0;
+var LAUNCHER = /(?:\b(?:ba|z|da|k)?sh(?:\.exe)?\s+(?:-\w+\s+)*-c|\bcmd(?:\.exe)?\s+\/[ck]|\b(?:pwsh|powershell)(?:\.exe)?\s+(?:-\w+\s+)*-(?:c|command)|\bssh\s+(?:-\S+\s+)*\S+)\s*$/i;
+var HEREDOC = /(?<![<\w\d)])<<(?!<)-?\s*(?:\\|(['"]))?([A-Za-z_][\w.-]*)\1?/g;
+function maskQuoted(command, shell = "posix") {
+  const esc = shell === "powershell" ? "`" : "\\";
+  const lines = command.split(/\r?\n/);
+  const out = [];
+  let line = "";
+  let i = 0;
+  let row = 0;
+  let text = lines[0] ?? "";
+  const ends = [];
+  let hereString;
+  const nextLine = () => {
+    out.push(line);
+    line = "";
+    row += 1;
+    if (row >= lines.length) return false;
+    while (ends.length && row < lines.length) {
+      const end = ends[0];
+      const l = end.tabs ? lines[row].replace(/^\t+/, "") : lines[row];
+      if (l.trim() === end.word) ends.shift();
+      row += 1;
+    }
+    if (hereString) {
+      while (row < lines.length && !lines[row].startsWith(hereString)) row += 1;
+      line += lines[row]?.slice(0, 2) ?? "";
+      text = lines[row]?.slice(2) ?? "";
+      hereString = void 0;
+      i = 0;
+      return row < lines.length;
+    }
+    if (row >= lines.length) return false;
+    text = lines[row];
+    i = 0;
+    return true;
+  };
+  for (; ; ) {
+    if (i >= text.length) {
+      if (!nextLine()) break;
       continue;
     }
-    const heredoc = /<<-?\s*(['"]?)([\w.-]+)\1/.exec(line);
-    if (heredoc) end = heredoc[2];
-    kept.push(line);
+    const c = text[i];
+    if (c === esc) {
+      line += text.slice(i, i + 2);
+      i += 2;
+      continue;
+    }
+    if (c === "#" && (i === 0 || /\s/.test(text[i - 1]))) {
+      i = text.length;
+      continue;
+    }
+    if (c === "@" && (text[i + 1] === "'" || text[i + 1] === '"') && text.slice(i + 2).trim() === "") {
+      line += `@${text[i + 1]}`;
+      hereString = `${text[i + 1]}@`;
+      i = text.length;
+      continue;
+    }
+    if (c === "'" || c === '"') {
+      let content = "";
+      let j = i + 1;
+      let closed = false;
+      for (; ; ) {
+        if (j >= text.length) {
+          if (row + 1 >= lines.length) break;
+          row += 1;
+          text = lines[row];
+          content += "\n";
+          j = 0;
+          continue;
+        }
+        const d = text[j];
+        if (c === '"' && d === esc && j + 1 < text.length) {
+          content += text.slice(j, j + 2);
+          j += 2;
+          continue;
+        }
+        if (d === c) {
+          closed = true;
+          break;
+        }
+        content += d;
+        j += 1;
+      }
+      const inner = LAUNCHER.test(line) ? maskQuoted(content, /cmd|pwsh|powershell/i.test(line.slice(-40)) ? "powershell" : "posix") : "Q";
+      line += `${c}${inner}${closed ? c : ""}`;
+      i = j + 1;
+      continue;
+    }
+    if (c === "<") {
+      HEREDOC.lastIndex = i;
+      const m = HEREDOC.exec(text);
+      if (m && m.index === i && !/\$\(\([^)]*$/.test(line)) {
+        ends.push({ word: m[2], tabs: text.slice(i + 2, i + 3) === "-" });
+        line += m[0].replace(/['"\\]/g, "");
+        i += m[0].length;
+        continue;
+      }
+    }
+    line += c;
+    i += 1;
   }
-  return kept.join("\n").replace(/'[^']*'|"(?:[^"\\]|\\.)*"/g, (q) => `${q[0]}Q${q[0]}`);
+  return out.join("\n");
 }
 function classifyTool(toolName, input, patterns) {
   if (!input) return [];
@@ -8819,7 +8908,7 @@ function classifyTool(toolName, input, patterns) {
   const cwd = leadingCd(command);
   const effects = [];
   if (patterns.switch.some((r) => r.test(command))) effects.push({ kind: "switch", cwd });
-  if (patterns.commit.some((r) => r.test(command)) || patterns.redirect.test(maskQuoted(command))) effects.push({ kind: "edit", path: cwd ?? "" });
+  if (patterns.commit.some((r) => r.test(command)) || patterns.redirect.test(maskQuoted(command, toolName === "PowerShell" ? "powershell" : "posix"))) effects.push({ kind: "edit", path: cwd ?? "" });
   if (patterns.run.some((r) => r.test(command))) effects.push({ kind: "run", command, cwd });
   if (patterns.review.some((r) => r.test(command))) effects.push({ kind: "review", command, cwd });
   return effects;
