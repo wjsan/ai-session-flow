@@ -8068,20 +8068,20 @@ async function getOrAddItem(project, ref, fieldNames2) {
       }
     }
   }`;
-  const read2 = async () => {
+  const read = async () => {
     const data = await graphql(query, { owner: ref.owner, repo: ref.repo, number: ref.number });
     const issue2 = data.repository?.issue;
     if (!issue2) throw new Error(`Issue ${ref.owner}/${ref.repo}#${ref.number} not found.`);
     return issue2;
   };
-  let issue = await read2();
+  let issue = await read();
   let node = issue.projectItems.nodes.find((n) => n.project.id === project.id);
   if (!node) {
     await graphql(
       `mutation($project: ID!, $content: ID!) { addProjectV2ItemById(input: { projectId: $project, contentId: $content }) { item { id } } }`,
       { project: project.id, content: issue.id }
     );
-    issue = await read2();
+    issue = await read();
     node = issue.projectItems.nodes.find((n) => n.project.id === project.id);
     if (!node) throw new Error("Issue was added to the project but the item could not be read back.");
   }
@@ -9256,7 +9256,7 @@ async function syncIfDue(config, now = /* @__PURE__ */ new Date()) {
 }
 
 // src/cli.ts
-import { existsSync as existsSync6, readFileSync as readFileSync8 } from "node:fs";
+import { existsSync as existsSync6, readFileSync as readFileSync7 } from "node:fs";
 
 // src/hooks.ts
 import { readFileSync as readFileSync6 } from "node:fs";
@@ -9526,9 +9526,10 @@ async function init(config, dryRun = false) {
 }
 
 // src/usage.ts
-import { existsSync as existsSync5, readdirSync as readdirSync2, readFileSync as readFileSync7, statSync as statSync3 } from "node:fs";
+import { createReadStream, existsSync as existsSync5, readdirSync as readdirSync2, statSync as statSync3 } from "node:fs";
 import { homedir as homedir3 } from "node:os";
 import { basename, join as join6 } from "node:path";
+import { createInterface } from "node:readline";
 var COST_WEIGHTS = { input: 1, cacheWrite5m: 1.25, cacheWrite1h: 2, cacheRead: 0.1, output: 5 };
 var CHARS_PER_TOKEN = 4;
 var SMALL_GROUP = 10;
@@ -9571,64 +9572,117 @@ function injectedText(o) {
   }
   return a.content;
 }
+var NOT_A_PROMPT = /^\s*(<command-|<local-command-|\[Request interrupted)/;
 function isPersonPrompt(o) {
-  if (o?.type !== "user" || o.isMeta || o.isSidechain) return false;
+  if (o?.type !== "user" || o.isMeta || o.isSidechain || o.isCompactSummary || o.isVisibleInTranscriptOnly) return false;
+  if (o.origin !== void 0 && o.origin?.kind !== "human") return false;
   const content = o.message?.content;
-  if (typeof content === "string") return content.trim().length > 0;
-  if (!Array.isArray(content)) return false;
-  return content.some((c) => c?.type === "text" && typeof c.text === "string" && c.text.trim()) && !content.some((c) => c?.type === "tool_result");
+  if (typeof content === "string") return content.trim().length > 0 && !NOT_A_PROMPT.test(content);
+  if (!Array.isArray(content) || content.some((c) => c?.type === "tool_result")) return false;
+  const texts = content.filter((c) => c?.type === "text" && typeof c.text === "string" && c.text.trim());
+  return texts.length > 0 && !texts.some((c) => NOT_A_PROMPT.test(c.text));
 }
-function parseTranscript(text) {
+function isQueuedPrompt(o) {
+  const a = o?.type === "attachment" ? o.attachment : void 0;
+  if (a?.type !== "queued_command" || o.isMeta || a.isMeta || o.isSidechain) return false;
+  if (a.commandMode !== void 0 && a.commandMode !== "prompt") return false;
+  if (a.origin !== void 0 && a.origin?.kind !== "human") return false;
+  return typeof a.prompt === "string" && a.prompt.trim().length > 0 && !NOT_A_PROMPT.test(a.prompt);
+}
+function isCompactBoundary(o) {
+  return o?.type === "system" && o.subtype === "compact_boundary" || o?.type === "user" && o.isCompactSummary === true;
+}
+function callKey(o) {
+  const id = typeof o?.message?.id === "string" ? o.message.id : void 0;
+  const req = typeof o?.requestId === "string" ? o.requestId : void 0;
+  if (id !== void 0) return req !== void 0 ? `${id}|${req}` : id;
+  return req !== void 0 ? `req|${req}` : void 0;
+}
+function transcriptParser(ctx = {}) {
   const out = { prompts: 0, calls: [], injectedTokens: 0 };
-  const byId = /* @__PURE__ */ new Map();
-  for (const line of text.split(/\r?\n/)) {
-    const o = parse3(line);
-    if (!o) continue;
-    if (!out.cwd && typeof o.cwd === "string") out.cwd = o.cwd;
-    if (!out.startedAt && typeof o.timestamp === "string" && !Number.isNaN(Date.parse(o.timestamp))) out.startedAt = o.timestamp;
-    const injected = injectedText(o);
-    if (injected !== void 0) {
-      out.injectedTokens += Math.ceil(injected.length / CHARS_PER_TOKEN);
-      continue;
+  const seen = ctx.seen ?? /* @__PURE__ */ new Set();
+  const local = /* @__PURE__ */ new Map();
+  let fallbackStart;
+  let fallbackCwd;
+  let injected = 0;
+  return {
+    get headKnown() {
+      return out.startedAt !== void 0 && out.cwd !== void 0;
+    },
+    finish() {
+      out.startedAt ??= fallbackStart;
+      out.cwd ??= fallbackCwd;
+      return out;
+    },
+    line(text) {
+      const o = parse3(text);
+      if (!o) return;
+      const sid = typeof o.sessionId === "string" ? o.sessionId : void 0;
+      if (ctx.sessionId !== void 0 && sid !== void 0 && sid !== ctx.sessionId) return;
+      const ts = typeof o.timestamp === "string" && !Number.isNaN(Date.parse(o.timestamp)) ? o.timestamp : void 0;
+      const cwd = typeof o.cwd === "string" ? o.cwd : void 0;
+      if (sid !== void 0 || ctx.sessionId === void 0) {
+        out.startedAt ??= ts;
+        out.cwd ??= cwd;
+      } else {
+        fallbackStart ??= ts;
+        fallbackCwd ??= cwd;
+      }
+      if (isCompactBoundary(o)) {
+        injected = 0;
+        return;
+      }
+      const inj = injectedText(o);
+      if (inj !== void 0) {
+        const t = Math.ceil(inj.length / CHARS_PER_TOKEN);
+        out.injectedTokens += t;
+        injected += t;
+        return;
+      }
+      if (isPersonPrompt(o) || isQueuedPrompt(o)) {
+        out.prompts++;
+        return;
+      }
+      if (o.type !== "assistant" || typeof o.message?.usage !== "object" || !o.message.usage || o.message.model === "<synthetic>") return;
+      const tokens = readTokens(o.message.usage);
+      const key = callKey(o);
+      const mine = key === void 0 ? void 0 : local.get(key);
+      if (mine !== void 0) out.calls[mine].tokens = tokens;
+      else if (key !== void 0 && seen.has(key)) return;
+      else {
+        if (key !== void 0) {
+          seen.add(key);
+          local.set(key, out.calls.length);
+        }
+        out.calls.push({ tokens, injectedBefore: injected });
+      }
     }
-    if (isPersonPrompt(o)) {
-      out.prompts++;
-      continue;
-    }
-    if (o.type !== "assistant" || typeof o.message?.usage !== "object" || !o.message.usage || o.message.model === "<synthetic>") continue;
-    const tokens = readTokens(o.message.usage);
-    const id = typeof o.message.id === "string" ? o.message.id : void 0;
-    const seen = id === void 0 ? void 0 : byId.get(id);
-    if (seen !== void 0) out.calls[seen].tokens = tokens;
-    else {
-      if (id !== void 0) byId.set(id, out.calls.length);
-      out.calls.push({ tokens, injectedBefore: out.injectedTokens });
-    }
-  }
-  return out;
+  };
 }
-function sessionUsage(id, main2, subagents, tracked) {
-  const m = parseTranscript(main2);
-  const subs = subagents.map(parseTranscript);
+function combineSession(id, main2, subs, tracked) {
   let tokens = zero();
-  for (const c of [...m.calls, ...subs.flatMap((s) => s.calls)]) tokens = add(tokens, c.tokens);
+  for (const c of [...main2.calls, ...subs.flatMap((s) => s.calls)]) tokens = add(tokens, c.tokens);
   const subagentCalls = subs.reduce((n, s) => n + s.calls.length, 0);
-  const u = {
+  let reread = 0;
+  let input = 0;
+  for (const c of [...main2.calls, ...subs.flatMap((s) => s.calls)]) {
+    if (c.injectedBefore <= 0) continue;
+    reread += c.injectedBefore;
+    input += totalInput(c.tokens);
+  }
+  return {
     id,
-    cwd: m.cwd,
-    startedAt: m.startedAt,
+    cwd: main2.cwd ?? null,
+    startedAt: main2.startedAt ?? null,
     tracked,
-    calls: m.calls.length + subagentCalls,
+    calls: main2.calls.length + subagentCalls,
     subagentCalls,
-    prompts: m.prompts,
+    prompts: main2.prompts,
     tokens,
     weighted: Math.round(weighted(tokens)),
-    injectedTokens: m.injectedTokens
+    injectedTokens: main2.injectedTokens + subs.reduce((n, s) => n + s.injectedTokens, 0),
+    pluginShare: reread > 0 && input > 0 ? reread / input : null
   };
-  const read2 = m.calls.filter((c) => c.injectedBefore > 0);
-  const input = read2.reduce((n, c) => n + totalInput(c.tokens), 0);
-  if (m.injectedTokens > 0) u.pluginShare = input > 0 ? read2.reduce((n, c) => n + c.injectedBefore, 0) / input : 0;
-  return u;
 }
 function percentile(sorted, p) {
   if (!sorted.length) return NaN;
@@ -9639,18 +9693,20 @@ function percentile(sorted, p) {
 }
 function distribution(values) {
   const s = values.filter((v) => Number.isFinite(v)).sort((a, b) => a - b);
-  return { n: s.length, median: percentile(s, 50), p25: percentile(s, 25), p75: percentile(s, 75), p90: percentile(s, 90) };
+  const at = (p) => s.length ? percentile(s, p) : null;
+  return { n: s.length, median: at(50), p25: at(25), p75: at(75), p90: at(90) };
 }
 function groupStats(sessions) {
-  const shares = sessions.flatMap((s) => s.pluginShare === void 0 ? [] : [s.pluginShare]);
+  const active = sessions.filter((s) => s.calls > 0);
   return {
     sessions: sessions.length,
-    small: sessions.length < SMALL_GROUP,
-    weightedPerCall: distribution(sessions.filter((s) => s.calls).map((s) => s.weighted / s.calls)),
-    weightedPerPrompt: distribution(sessions.filter((s) => s.prompts).map((s) => s.weighted / s.prompts)),
-    weightedTotal: distribution(sessions.map((s) => s.weighted)),
-    calls: distribution(sessions.map((s) => s.calls)),
-    ...shares.length ? { pluginShare: distribution(shares) } : {}
+    withoutCalls: sessions.length - active.length,
+    small: active.length < SMALL_GROUP,
+    weightedPerCall: distribution(active.map((s) => s.weighted / s.calls)),
+    weightedPerPrompt: distribution(active.filter((s) => s.prompts).map((s) => s.weighted / s.prompts)),
+    weightedTotal: distribution(active.map((s) => s.weighted)),
+    calls: distribution(active.map((s) => s.calls)),
+    pluginShare: distribution(active.flatMap((s) => s.pluginShare === null ? [] : [s.pluginShare]))
   };
 }
 function transcriptsRoot(env = process.env, home = homedir3()) {
@@ -9659,6 +9715,10 @@ function transcriptsRoot(env = process.env, home = homedir3()) {
 function isTracked(id) {
   return existsSync5(join6(stateDir(), "sessions", `${safeName(id)}.json`));
 }
+function projectMatches(cwd, text) {
+  const norm = (s) => s.replace(/\\/g, "/").toLowerCase();
+  return norm(cwd ?? "").includes(norm(text));
+}
 function list(dir) {
   try {
     return readdirSync2(dir);
@@ -9666,16 +9726,43 @@ function list(dir) {
     return [];
   }
 }
-function read(file) {
-  try {
-    return readFileSync7(file, "utf8");
-  } catch {
-    return "";
-  }
+function eachLine(file, onLine) {
+  return new Promise((resolve3) => {
+    const stream = createReadStream(file, { encoding: "utf8" });
+    const rl = createInterface({ input: stream, crlfDelay: Infinity });
+    let done = false;
+    const finish = (e) => {
+      if (done) return;
+      done = true;
+      rl.close();
+      stream.destroy();
+      resolve3(e);
+    };
+    stream.on("error", (e) => finish(e));
+    rl.on("error", (e) => finish(e));
+    rl.on("line", (l) => {
+      if (!done && onLine(l) === false) finish();
+    });
+    rl.on("close", () => finish());
+  });
 }
-function collectUsage(opts, tracked = isTracked) {
+async function readTranscript(file, ctx, warn, headOnly = false) {
+  const p = transcriptParser(ctx);
+  const err = await eachLine(file, (l) => {
+    p.line(l);
+    return !(headOnly && p.headKnown);
+  });
+  if (err) {
+    warn(`could not read ${file} (${err.code ?? err.message}); left out.`);
+    return void 0;
+  }
+  return p.finish();
+}
+var stderrNote = (msg) => process.stderr.write(`note: ${msg}
+`);
+async function collectUsage(opts, tracked = isTracked, warn = stderrNote) {
   const root = opts.dir ?? transcriptsRoot();
-  const out = [];
+  const candidates = [];
   for (const project of list(root)) {
     const projectDir = join6(root, project);
     for (const name of list(projectDir)) {
@@ -9687,40 +9774,67 @@ function collectUsage(opts, tracked = isTracked) {
         continue;
       }
       const id = basename(name, ".jsonl");
-      const subDir = join6(projectDir, id, "subagents");
-      const subs = list(subDir).filter((f) => f.startsWith("agent-") && f.endsWith(".jsonl")).map((f) => read(join6(subDir, f)));
-      const u = sessionUsage(id, read(file), subs, tracked(id));
-      const start2 = u.startedAt ? Date.parse(u.startedAt) : NaN;
-      if (Number.isNaN(start2) || start2 < opts.since.getTime() || opts.until && start2 >= opts.until.getTime()) continue;
-      if (opts.project && !(u.cwd ?? "").toLowerCase().includes(opts.project.toLowerCase())) continue;
-      out.push(u);
+      const head = await readTranscript(file, { sessionId: id }, warn, true);
+      const start2 = head?.startedAt ? Date.parse(head.startedAt) : NaN;
+      if (Number.isNaN(start2) || opts.until && start2 >= opts.until.getTime()) continue;
+      if (opts.project && !projectMatches(head?.cwd, opts.project)) continue;
+      candidates.push({ id, file, projectDir, start: start2 });
     }
   }
-  return out.sort((a, b) => (a.startedAt ?? "").localeCompare(b.startedAt ?? ""));
+  candidates.sort((a, b) => a.start - b.start || a.file.localeCompare(b.file));
+  const seen = /* @__PURE__ */ new Set();
+  const out = [];
+  for (const c of candidates) {
+    const main2 = await readTranscript(c.file, { sessionId: c.id, seen }, warn);
+    if (!main2 || c.start < opts.since.getTime()) continue;
+    const subDir = join6(c.projectDir, c.id, "subagents");
+    const subs = [];
+    for (const f of list(subDir).filter((f2) => f2.startsWith("agent-") && f2.endsWith(".jsonl")).sort()) {
+      const s = await readTranscript(join6(subDir, f), { sessionId: c.id, seen }, warn);
+      if (s) subs.push(s);
+    }
+    out.push(combineSession(c.id, main2, subs, tracked(c.id)));
+  }
+  return out;
 }
 function parseDate(value, endOfDay = false) {
-  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value.trim());
-  const d = m ? new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]) + (endOfDay ? 1 : 0)) : new Date(value);
-  if (Number.isNaN(d.getTime())) throw new Error(`"${value}" is not a date (use YYYY-MM-DD).`);
-  return d;
+  const v = value.trim();
+  const m = /^(\d{4})-(\d{2})-(\d{2})(T.*)?$/.exec(v);
+  if (!m) throw new Error(`"${value}" is not a date (use YYYY-MM-DD).`);
+  const [y, mo, d] = [Number(m[1]), Number(m[2]), Number(m[3])];
+  const check = new Date(Date.UTC(y, mo - 1, d));
+  if (check.getUTCFullYear() !== y || check.getUTCMonth() !== mo - 1 || check.getUTCDate() !== d) throw new Error(`"${value}" is not a date (use YYYY-MM-DD).`);
+  const date = m[4] ? new Date(v) : new Date(y, mo - 1, d + (endOfDay ? 1 : 0));
+  if (Number.isNaN(date.getTime())) throw new Error(`"${value}" is not a date (use YYYY-MM-DD).`);
+  return date;
+}
+function parsePeriod(since, until) {
+  const s = parseDate(since);
+  const u = until === void 0 ? void 0 : parseDate(until, true);
+  if (u && u.getTime() <= s.getTime()) throw new Error(`--until (${until}) must not be before --since (${since}).`);
+  return { since: s, until: u };
+}
+function localDay(d) {
+  const p = (n) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
 }
 function usageReport(sessions, opts) {
   return {
     since: opts.since.toISOString(),
-    ...opts.until ? { until: opts.until.toISOString() } : {},
-    ...opts.project ? { project: opts.project } : {},
+    until: opts.until ? opts.until.toISOString() : null,
+    project: opts.project ?? null,
     weights: COST_WEIGHTS,
     groups: { tracked: groupStats(sessions.filter((s) => s.tracked)), untracked: groupStats(sessions.filter((s) => !s.tracked)) },
     sessions
   };
 }
 function fmt(n) {
-  if (!Number.isFinite(n)) return "-";
+  if (n === null || !Number.isFinite(n)) return "-";
   if (n >= 1e6) return `${(n / 1e6).toFixed(1)}M`;
   return n >= 1e4 ? `${(n / 1e3).toFixed(0)}k` : n >= 1e3 ? `${(n / 1e3).toFixed(1)}k` : n.toFixed(n < 10 && n % 1 ? 1 : 0);
 }
 function pct(n) {
-  return Number.isFinite(n) ? `${(n * 100).toFixed(2)}%` : "-";
+  return n !== null && Number.isFinite(n) ? `${(n * 100).toFixed(2)}%` : "-";
 }
 function row(cells, widths) {
   return cells.map((c, i) => i ? c.padStart(widths[i]) : c.padEnd(widths[i])).join("  ").trimEnd();
@@ -9728,8 +9842,11 @@ function row(cells, widths) {
 function formatUsage(r) {
   const lines = [];
   const { tracked, untracked } = r.groups;
-  lines.push(`Sessions started ${r.since.slice(0, 10)}${r.until ? ` to ${r.until.slice(0, 10)} (exclusive)` : ""}${r.project ? `, cwd containing "${r.project}"` : ""}: ${tracked.sessions} tracked, ${untracked.sessions} untracked.`);
-  lines.push("Tokens are input-token equivalents (input 1, cache write 1.25 / 2 for 1 h, cache read 0.1, output 5).");
+  const period = `${localDay(new Date(r.since))}${r.until ? ` to ${localDay(new Date(Date.parse(r.until) - 1))}` : " onwards"}`;
+  lines.push(`Sessions started ${period} (local time)${r.project ? `, cwd containing "${r.project}"` : ""}: ${tracked.sessions} tracked, ${untracked.sessions} untracked.`);
+  const empty = tracked.withoutCalls + untracked.withoutCalls;
+  if (empty) lines.push(`Left out of the numbers: ${empty} session${empty === 1 ? "" : "s"} with no API call (${tracked.withoutCalls} tracked, ${untracked.withoutCalls} untracked).`);
+  lines.push("A session counts by its start time; all its calls count. Tokens are input-token equivalents (input 1, cache write 1.25 / 2 for 1 h, cache read 0.1, output 5).");
   lines.push("");
   const w = [24, 9, 9, 9, 9, 9];
   lines.push(row(["", "n", "p25", "median", "p75", "p90"], w));
@@ -9740,7 +9857,7 @@ function formatUsage(r) {
       const d = g[key];
       lines.push(row([`  ${name}`, String(d.n), fmt(d.p25), fmt(d.median), fmt(d.p75), fmt(d.p90)], w));
     }
-    if (g.pluginShare) {
+    if (g.pluginShare.n) {
       const d = g.pluginShare;
       lines.push(row(["  plugin share (est.)", String(d.n), pct(d.p25), pct(d.median), pct(d.p75), pct(d.p90)], w));
     }
@@ -9748,14 +9865,40 @@ function formatUsage(r) {
   const mine = r.sessions.filter((s) => s.tracked);
   if (mine.length) {
     lines.push("");
-    lines.push("Tracked sessions (plugin share is an estimate: injected characters / 4, re-read in every later call):");
+    lines.push("Tracked sessions (plugin share is an estimate: injected characters / 4, re-read in every later call until a /compact):");
     const sw = [47, 7, 9, 8, 10, 12, 10];
     lines.push(row(["session", "calls", "subagent", "prompts", "tokens", "injected", "share"], sw));
     for (const s of mine) {
-      lines.push(row([`${s.id} ${s.startedAt?.slice(0, 10) ?? ""}`.trim(), String(s.calls), String(s.subagentCalls), String(s.prompts), fmt(s.weighted), String(s.injectedTokens), s.pluginShare === void 0 ? "-" : pct(s.pluginShare)], sw));
+      const day = s.startedAt ? localDay(new Date(s.startedAt)) : "";
+      lines.push(row([`${s.id} ${day}`.trim(), String(s.calls), String(s.subagentCalls), String(s.prompts), fmt(s.weighted), String(s.injectedTokens), pct(s.pluginShare)], sw));
     }
   }
   return lines.join("\n");
+}
+
+// src/args.ts
+var BOOLEAN_FLAGS = /* @__PURE__ */ new Set(["force", "no-comment", "end", "json", "dry-run", "help", "version", "loop"]);
+var FREE_TEXT_FLAGS = /* @__PURE__ */ new Set(["body"]);
+function parseArgs(argv) {
+  const positional = [];
+  const flags = {};
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a.startsWith("--")) {
+      const [name, inline] = a.slice(2).split("=", 2);
+      if (inline !== void 0) flags[name] = inline;
+      else if (BOOLEAN_FLAGS.has(name)) flags[name] = true;
+      else {
+        const value = argv[++i];
+        if (value === void 0 || value.startsWith("--") && !FREE_TEXT_FLAGS.has(name)) throw new Error(`--${name} needs a value.`);
+        flags[name] = value;
+      }
+    } else positional.push(a);
+  }
+  return { positional, flags };
+}
+function str(flag) {
+  return typeof flag === "string" ? flag : void 0;
 }
 
 // src/version.ts
@@ -9785,7 +9928,9 @@ Usage: ai-session-flow <command> [options]
   status [--json]                  list the sessions on this machine
   usage --since <date> [--until <date>] [--project <text>] [--dir <path>] [--json]
                                    compare the token usage of tracked and untracked sessions
-                                   from the local Claude Code transcripts (no network)
+                                   from the local Claude Code transcripts (no network); dates are
+                                   local days, --until included; a session counts by its start
+                                   time, with all its calls
   flush [--loop]                   send the session's pending changes to GitHub
   hook                             handle an agent hook event (JSON on stdin); used by the plugins
   hook-flush                       send the session to GitHub from an async hook (JSON on stdin)
@@ -9796,28 +9941,6 @@ Common options:
 
 Issues: owner/repo#N, repo#N, #N (current repo) or an issue URL.
 Config: .ai-session-flow.yml from the current folder upwards, or ~/.ai-session-flow/config.yml.`;
-var BOOLEAN_FLAGS = /* @__PURE__ */ new Set(["force", "no-comment", "end", "json", "dry-run", "help", "version", "loop"]);
-function parseArgs(argv) {
-  const positional = [];
-  const flags = {};
-  for (let i = 0; i < argv.length; i++) {
-    const a = argv[i];
-    if (a.startsWith("--")) {
-      const [name, inline] = a.slice(2).split("=", 2);
-      if (inline !== void 0) flags[name] = inline;
-      else if (BOOLEAN_FLAGS.has(name)) flags[name] = true;
-      else {
-        const value = argv[++i];
-        if (value === void 0) throw new Error(`--${name} needs a value.`);
-        flags[name] = value;
-      }
-    } else positional.push(a);
-  }
-  return { positional, flags };
-}
-function str(flag) {
-  return typeof flag === "string" ? flag : void 0;
-}
 function sessionId(args) {
   return resolveSession(str(args.flags.session)).id;
 }
@@ -9907,7 +10030,7 @@ async function main(argv) {
       return 0;
     }
     case "checkpoint": {
-      const body = str(args.flags["body-file"]) ? readFileSync8(str(args.flags["body-file"]), "utf8") : str(args.flags.body);
+      const body = str(args.flags["body-file"]) ? readFileSync7(str(args.flags["body-file"]), "utf8") : str(args.flags.body);
       if (!body?.trim()) throw new Error("checkpoint needs --body or --body-file: where you are, what was tried, what is next, open questions.");
       console.log(`checkpoint of ${await checkpoint(sessionId(args), str(args.flags.issue), body)} published`);
       return 0;
@@ -9945,11 +10068,10 @@ async function main(argv) {
     case "usage": {
       const since = str(args.flags.since);
       if (!since) throw new Error("usage needs --since <date> (YYYY-MM-DD).");
-      const until = str(args.flags.until);
-      const opts = { since: parseDate(since), until: until ? parseDate(until, true) : void 0, project: str(args.flags.project), dir: str(args.flags.dir) };
+      const opts = { ...parsePeriod(since, str(args.flags.until)), project: str(args.flags.project), dir: str(args.flags.dir) };
       const root = opts.dir ?? transcriptsRoot();
       if (!existsSync6(root)) console.error(`note: no transcripts at ${root} (set CLAUDE_CONFIG_DIR or pass --dir).`);
-      const report = usageReport(collectUsage(opts), opts);
+      const report = usageReport(await collectUsage(opts), opts);
       console.log(args.flags.json ? JSON.stringify(report, null, 2) : formatUsage(report));
       return 0;
     }

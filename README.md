@@ -104,12 +104,13 @@ ai-session-flow usage --since 2026-11-01                          # every sessio
 ai-session-flow usage --since 2026-11-01 --until 2026-11-30 --project my-repo --json
 ```
 
-It reads Claude Code's local transcripts (`$CLAUDE_CONFIG_DIR/projects`, else `~/.claude/projects`, on Windows, macOS and Linux; `--dir` points elsewhere). No network, no model call: it costs no tokens. A session is **tracked** when `~/.ai-session-flow/sessions` (or `AI_SESSION_FLOW_HOME`) has a file with its id. `--project` keeps the sessions whose folder contains the text. `--until` includes the day named.
+It reads Claude Code's local transcripts (`$CLAUDE_CONFIG_DIR/projects`, else `~/.claude/projects`, on Windows, macOS and Linux; `--dir` points elsewhere), one line at a time. No network, no model call: it costs no tokens. A session is **tracked** when `~/.ai-session-flow/sessions` (or `AI_SESSION_FLOW_HOME`) has a file with its id. `--project` keeps the sessions whose folder contains the text (`\` and `/` alike, case ignored). Dates are local calendar days and `--until` includes the day named. A session is selected by its **start time**, and then all its calls count, even those made after `--until`. A file that cannot be read is left out with a note on stderr.
 
 What it shows, per group (tracked, untracked): the 25th, 50th (median), 75th and 90th percentiles of tokens per API call, per prompt you wrote and per session, and of API calls per session; for each tracked session, the **plugin share**.
 
-- **Tokens** are input-token equivalents, so one number reflects the cost: input 1, cache write 1.25 (2 for the 1-hour cache), cache read 0.1, output 5, the ratios of Anthropic's current prices to the input price, the same for every model, so no price table is needed. Subagents count in their session (their calls are also shown apart). One API response written on several lines is counted once.
-- **Plugin share** is an estimate: the injected text counted as characters / 4, re-read in every later call of the session, over everything those calls read.
+- **Tokens** are input-token equivalents, so one number reflects the cost: input 1, cache write 1.25 (2 for the 1-hour cache), cache read 0.1, output 5, the ratios of Anthropic's current prices to the input price, the same for every model, so no price table is needed. Subagents count in their session (their calls are also shown apart). One API response written on several lines is counted once, and so is a call copied into another session's file when a session is forked or resumed: it counts in the session where it first appeared. Sessions with no API call (opened and closed) are left out of the numbers; the output says how many.
+- **Prompts** are what you typed: tool results, compact summaries, slash commands, interruption markers and messages from subagents or task notifications are not prompts. A prompt you typed while the agent was busy (queued) counts.
+- **Plugin share** is an estimate: the injected text counted as characters / 4, re-read in every later call of the same transcript (main thread or subagent) until a `/compact`, over everything those calls read. It shows `-` when no call re-read it.
 
 How to read the numbers:
 
