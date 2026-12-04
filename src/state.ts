@@ -53,6 +53,18 @@ export interface SessionState {
   attentionChangedAt: string;
   /** Write attention without waiting for the debounce (explicit commands, session end). */
   attentionImmediate?: boolean;
+  /**
+   * The person paused the session on purpose: tool use still shows working, but every end of
+   * turn shows paused again. Only a prompt or an explicit attention command clears it.
+   */
+  paused?: boolean;
+  /**
+   * The current turn started a background task. Only read when the Stop event has no
+   * `background_tasks` list (older Claude Code); cleared at every prompt and end of turn.
+   */
+  backgroundTurn?: boolean;
+  /** The "missing attention option" notice was already given to this session (once per session). */
+  attentionFallbackNoticed?: boolean;
   /** Process id of the agent itself (found among the hook's ancestors), for liveness checks on this machine. */
   agentPid?: number;
   /** Issue the session acts on when no branch tells otherwise (spec §6). */
@@ -177,12 +189,14 @@ export function listSessions(): SessionState[] {
 }
 
 /**
- * Session to act on: --session, then AI_SESSION_FLOW_SESSION, then the last one used on this machine.
- * The last-used fallback is for a person typing commands; with several sessions on one machine it can
- * pick the wrong one, so agents and hooks must always pass the id.
+ * Session to act on: --session, then AI_SESSION_FLOW_SESSION, then CLAUDE_CODE_SESSION_ID (set by
+ * Claude Code in the agent's shell and in `!` commands, so a command typed there acts on its own
+ * session), then the last one used on this machine. The last-used fallback is for a person typing
+ * commands; with several sessions on one machine it can pick the wrong one, so agents and hooks
+ * must always pass the id.
  */
-export function resolveSession(explicit?: string): SessionState {
-  let id = explicit ?? process.env.AI_SESSION_FLOW_SESSION;
+export function resolveSession(explicit?: string, env: NodeJS.ProcessEnv = process.env): SessionState {
+  let id = explicit ?? (env.AI_SESSION_FLOW_SESSION || env.CLAUDE_CODE_SESSION_ID || undefined);
   if (!id) {
     id = readCurrent();
     if (id) console.error(`note: no --session given; using the last session used on this machine (${id}).`);

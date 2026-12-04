@@ -28,6 +28,11 @@ export interface Config {
   /** Repositories whose branches bind issues automatically (default: any repo of the Project owner). */
   repos?: string[];
   staleMinutes: number;
+  /**
+   * A session in background (waiting for a process it started) does not move its heartbeat:
+   * it goes stale only after this long, and only where its agent process cannot be checked.
+   */
+  backgroundStaleMinutes: number;
   /** Minimum interval between heartbeat writes when nothing else changes. */
   heartbeatMinutes: number;
   attentionDebounceSeconds: number;
@@ -51,6 +56,9 @@ const DEFAULT_STAGE_NAMES: Record<Stage, string> = {
 const DEFAULT_ATTENTION_NAMES: Record<Attention, string> = {
   working: "🟢 Working",
   waiting: "🟡 Waiting",
+  background: "🔵 Background",
+  paused: "🟣 Paused",
+  idle: "🟠 Idle",
   stopped: "⚪ Stopped",
 };
 
@@ -143,6 +151,7 @@ export function parseConfig(text: string, path: string): Config {
     branchPattern: raw.branch_pattern ?? "^(\\d+)-",
     repos: Array.isArray(raw.repos) ? raw.repos.map(String) : undefined,
     staleMinutes: Number(raw.stale_minutes ?? 30),
+    backgroundStaleMinutes: Number(raw.background_stale_minutes ?? 240),
     heartbeatMinutes: Number(raw.heartbeat_minutes ?? 5),
     attentionDebounceSeconds: Number(raw.attention_debounce_seconds ?? 30),
     classify: {

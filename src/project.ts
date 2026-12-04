@@ -6,7 +6,14 @@ export interface ProjectField {
   id: string;
   name: string;
   dataType: string;
-  options?: { id: string; name: string }[];
+  options?: SelectOption[];
+}
+
+export interface SelectOption {
+  id: string;
+  name: string;
+  color?: string;
+  description?: string;
 }
 
 export interface ProjectInfo {
@@ -20,7 +27,7 @@ const FIELDS_FRAGMENT = `
   fields(first: 100) {
     nodes {
       ... on ProjectV2FieldCommon { id name dataType }
-      ... on ProjectV2SingleSelectField { options { id name } }
+      ... on ProjectV2SingleSelectField { options { id name color description } }
     }
   }`;
 
@@ -139,6 +146,26 @@ export async function createSingleSelectField(project: ProjectInfo, name: string
     }`,
     { p: project.id, n: name, o: options.map((o) => ({ ...o, description: "" })) },
   );
+}
+
+/**
+ * Replaces the option list of a single-select field. Options sent with their `id` are kept
+ * (with their item values); options without one are created. An option left out is deleted,
+ * so callers always send every existing option (see init's mergeOptions).
+ */
+export async function updateSingleSelectOptions(
+  field: ProjectField,
+  options: { id?: string; name: string; color: string; description: string }[],
+): Promise<SelectOption[]> {
+  const data = await graphql(
+    `mutation($f: ID!, $o: [ProjectV2SingleSelectFieldOptionInput!]) {
+      updateProjectV2Field(input: { fieldId: $f, singleSelectOptions: $o }) {
+        projectV2Field { ... on ProjectV2SingleSelectField { options { id name color description } } }
+      }
+    }`,
+    { f: field.id, o: options },
+  );
+  return data.updateProjectV2Field.projectV2Field.options;
 }
 
 export async function createTextField(project: ProjectInfo, name: string): Promise<void> {

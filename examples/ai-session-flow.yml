@@ -25,6 +25,9 @@ project:
 # attention:
 #   working: 🟢 Working
 #   waiting: 🟡 Waiting
+#   background: 🔵 Background   # the agent waits for a process it started, not for you
+#   paused: 🟣 Paused           # you paused the session (/ai-session-flow:pause)
+#   idle: 🟠 Idle               # alive but doing nothing (set by sync only)
 #   stopped: ⚪ Stopped
 
 # Optional: move your own board column, forward only (spec §5.1).
@@ -46,6 +49,7 @@ branch_pattern: '^(\d+)-'   # issue number from the branch name (single quotes: 
 # repos: [my-org/app, my-org/service]   # repos whose branches bind issues automatically
                                          # (default: every repo of the Project owner)
 stale_minutes: 30              # no activity for this long: the session is considered dead
+background_stale_minutes: 240  # the same for a session waiting for its own background task
 heartbeat_minutes: 5           # minimum interval between heartbeat writes
 attention_debounce_seconds: 30 # attention must stay the same this long before it is written
 

@@ -13,8 +13,18 @@ export type Stage = ProgressStage | "abandoned";
 
 export const ALL_STAGES: readonly Stage[] = [...STAGES, "abandoned"];
 
-export const ATTENTION = ["working", "waiting", "stopped"] as const;
+/** Board order (D10). `idle` is written only by sync: no event tells it (spec §4). */
+export const ATTENTION = ["working", "waiting", "background", "paused", "idle", "stopped"] as const;
 export type Attention = (typeof ATTENTION)[number];
+
+/** Values a person or an agent may set with `ai-session-flow attention`. */
+export const SETTABLE_ATTENTION: readonly Attention[] = ATTENTION.filter((a) => a !== "idle");
+
+/**
+ * Closest older value, for Projects whose attention field was created before
+ * background/paused/idle existed (the write must not fail until `init` adds them).
+ */
+export const ATTENTION_FALLBACK: Partial<Record<Attention, Attention>> = { background: "working", paused: "waiting", idle: "stopped" };
 
 export function isStage(value: string): value is Stage {
   return (ALL_STAGES as readonly string[]).includes(value);

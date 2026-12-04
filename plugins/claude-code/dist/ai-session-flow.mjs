@@ -7650,12 +7650,11 @@ var STAGES = [
   "done"
 ];
 var ALL_STAGES = [...STAGES, "abandoned"];
-var ATTENTION = ["working", "waiting", "stopped"];
+var ATTENTION = ["working", "waiting", "background", "paused", "idle", "stopped"];
+var SETTABLE_ATTENTION = ATTENTION.filter((a) => a !== "idle");
+var ATTENTION_FALLBACK = { background: "working", paused: "waiting", idle: "stopped" };
 function isStage(value) {
   return ALL_STAGES.includes(value);
-}
-function isAttention(value) {
-  return ATTENTION.includes(value);
 }
 function stageOrder(stage2) {
   return STAGES.indexOf(stage2);
@@ -7692,6 +7691,9 @@ var DEFAULT_STAGE_NAMES = {
 var DEFAULT_ATTENTION_NAMES = {
   working: "\u{1F7E2} Working",
   waiting: "\u{1F7E1} Waiting",
+  background: "\u{1F535} Background",
+  paused: "\u{1F7E3} Paused",
+  idle: "\u{1F7E0} Idle",
   stopped: "\u26AA Stopped"
 };
 var ConfigError = class extends Error {
@@ -7774,6 +7776,7 @@ function parseConfig(text, path) {
     branchPattern: raw.branch_pattern ?? "^(\\d+)-",
     repos: Array.isArray(raw.repos) ? raw.repos.map(String) : void 0,
     staleMinutes: Number(raw.stale_minutes ?? 30),
+    backgroundStaleMinutes: Number(raw.background_stale_minutes ?? 240),
     heartbeatMinutes: Number(raw.heartbeat_minutes ?? 5),
     attentionDebounceSeconds: Number(raw.attention_debounce_seconds ?? 30),
     classify: {
@@ -8023,7 +8026,7 @@ var FIELDS_FRAGMENT = `
   fields(first: 100) {
     nodes {
       ... on ProjectV2FieldCommon { id name dataType }
-      ... on ProjectV2SingleSelectField { options { id name } }
+      ... on ProjectV2SingleSelectField { options { id name color description } }
     }
   }`;
 async function getProject(owner, number) {
@@ -8093,6 +8096,17 @@ async function createSingleSelectField(project, name, options) {
     }`,
     { p: project.id, n: name, o: options.map((o) => ({ ...o, description: "" })) }
   );
+}
+async function updateSingleSelectOptions(field, options) {
+  const data = await graphql(
+    `mutation($f: ID!, $o: [ProjectV2SingleSelectFieldOptionInput!]) {
+      updateProjectV2Field(input: { fieldId: $f, singleSelectOptions: $o }) {
+        projectV2Field { ... on ProjectV2SingleSelectField { options { id name color description } } }
+      }
+    }`,
+    { f: field.id, o: options }
+  );
+  return data.updateProjectV2Field.projectV2Field.options;
 }
 async function createTextField(project, name) {
   await graphql(
@@ -8271,6 +8285,10 @@ function setAttention(s, value, now, immediate = false) {
   if (immediate) s.attentionImmediate = true;
   touch(s, now);
 }
+function setExplicitAttention(s, value, now) {
+  s.paused = value === "paused";
+  setAttention(s, value, now, true);
+}
 function usable(issue) {
   return !!issue && !issue.lost && issue.max !== "abandoned";
 }
@@ -8403,6 +8421,72 @@ function issueInPrompt(prompt, here2, config) {
   return first ? formatRef(first) : void 0;
 }
 
+// src/attention.ts
+var FINISHED_TASK_STATUSES = /* @__PURE__ */ new Set([
+  "completed",
+  "complete",
+  "succeeded",
+  "success",
+  "done",
+  "finished",
+  "exited",
+  "failed",
+  "failure",
+  "error",
+  "errored",
+  "killed",
+  "stopped",
+  "cancelled",
+  "canceled",
+  "aborted",
+  "terminated",
+  "timeout",
+  "timed_out"
+]);
+function taskFinished(task) {
+  return typeof task?.status === "string" && FINISHED_TASK_STATUSES.has(task.status.toLowerCase());
+}
+function startsBackground(toolInput, toolResponse) {
+  if (toolInput?.run_in_background === true) return true;
+  return !!toolResponse && typeof toolResponse === "object" && toolResponse.status === "async_launched";
+}
+function backgroundRunning(tasks, turnMark) {
+  if (Array.isArray(tasks)) return tasks.some((t) => !taskFinished(t));
+  return !!turnMark;
+}
+function attentionAtStop(paused, background) {
+  if (paused) return "paused";
+  return background ? "background" : "waiting";
+}
+var PAUSE_MARKER = "<!-- ai-session-flow:pause -->";
+function isPauseCommand(prompt) {
+  if (!prompt) return false;
+  const text = prompt.trim();
+  if (/^\/ai-session-flow:pause(\s|$)/.test(text) || /^\/pause$/.test(text)) return true;
+  if (/<command-name>\s*\/?ai-session-flow:pause\s*<\/command-name>/.test(text)) return true;
+  return text.includes(PAUSE_MARKER);
+}
+function attentionOption(config, value, options) {
+  let shown = value;
+  if (options) {
+    const exists = (a) => options.some((o) => o.name === config.attention[a]);
+    while (!exists(shown) && ATTENTION_FALLBACK[shown]) shown = ATTENTION_FALLBACK[shown];
+  }
+  return { name: config.attention[shown], fallback: shown !== value };
+}
+function attentionFromName(config, name) {
+  if (!name) return void 0;
+  const entry = Object.entries(config.attention).find(([, display]) => display === name);
+  return entry?.[0];
+}
+function noticeFallbackOnce(s, config, wanted, shown) {
+  if (s.attentionFallbackNoticed) return;
+  s.notices.push(
+    `field "${config.fields.attention}" has no option "${config.attention[wanted]}" yet, so "${shown}" was written. Run \`ai-session-flow init\` to add the missing options.`
+  );
+  s.attentionFallbackNoticed = true;
+}
+
 // src/state.ts
 import { randomUUID } from "node:crypto";
 import {
@@ -8502,8 +8586,8 @@ function updateSession(id, fn) {
 function listSessions() {
   return readdirSync(sessionsDir()).filter((f) => f.endsWith(".json")).map((f) => migrate(JSON.parse(readFileSync3(join3(sessionsDir(), f), "utf8")))).sort((a, b) => b.lastActivity.localeCompare(a.lastActivity));
 }
-function resolveSession(explicit) {
-  let id = explicit ?? process.env.AI_SESSION_FLOW_SESSION;
+function resolveSession(explicit, env = process.env) {
+  let id = explicit ?? (env.AI_SESSION_FLOW_SESSION || env.CLAUDE_CODE_SESSION_ID || void 0);
   if (!id) {
     id = readCurrent();
     if (id) console.error(`note: no --session given; using the last session used on this machine (${id}).`);
@@ -8575,12 +8659,19 @@ function stageFromName(config, name) {
   const entry = Object.entries(config.stages).find(([, display]) => display === name);
   return entry && isStage(entry[0]) ? entry[0] : void 0;
 }
-function isStale(config, heartbeat, now) {
+function isStale(config, heartbeat, now, minutes = config.staleMinutes) {
   if (!heartbeat) return true;
   const t = Date.parse(heartbeat);
-  return Number.isNaN(t) || now.getTime() - t > config.staleMinutes * 6e4;
+  return Number.isNaN(t) || now.getTime() - t > minutes * 6e4;
 }
-function planIssue(config, s, key, issue, remote, boardOptions, now) {
+function holderGone(config, remote, now) {
+  const f = config.fields;
+  const attention2 = attentionFromName(config, remote[f.attention]);
+  if (attention2 === "stopped" || attention2 === "idle") return true;
+  if (attention2 === "paused") return false;
+  return isStale(config, remote[f.heartbeat], now, attention2 === "background" ? config.backgroundStaleMinutes : config.staleMinutes);
+}
+function planIssue(config, s, key, issue, remote, boardOptions, now, attentionOptions) {
   const f = config.fields;
   const me = sessionKey(s);
   const holder = remote[f.session];
@@ -8588,8 +8679,8 @@ function planIssue(config, s, key, issue, remote, boardOptions, now) {
   let max = issue.max;
   let active = issue.active;
   if (issue.bind) {
-    const holderGone = remote[f.attention] === config.attention.stopped || isStale(config, remote[f.heartbeat], now);
-    if (holder && holder !== me && !issue.bind.force && !holderGone) {
+    const gone = holderGone(config, remote, now);
+    if (holder && holder !== me && !issue.bind.force && !gone) {
       plan.lost = `${key} is held by live session ${holder} (last activity ${remote[f.heartbeat]}); this session did not bind it. Use sub-issues for parallel work, or bind with --force to take it over.`;
       return plan;
     }
@@ -8602,7 +8693,7 @@ function planIssue(config, s, key, issue, remote, boardOptions, now) {
     plan.settled = true;
     if (holder !== me) {
       plan.set[f.session] = me;
-      plan.started = startEvent(config, s, max, holder ? { key: holder, how: holderGone ? "stale" : "forced" } : void 0);
+      plan.started = startEvent(config, s, max, holder ? { key: holder, how: gone ? "stale" : "forced" } : void 0);
     }
   } else if (holder !== me) {
     plan.lost = holder ? `${key} is now held by session ${holder}. This session stopped writing to it.` : `${key} is no longer held by this session. This session stopped writing to it.`;
@@ -8622,7 +8713,9 @@ function planIssue(config, s, key, issue, remote, boardOptions, now) {
     plan.stages = { max, active: [max] };
   }
   if (remote[f.stage] !== config.stages[max]) plan.set[f.stage] = config.stages[max];
-  const attention2 = config.attention[s.attention];
+  const option = attentionOption(config, s.attention, attentionOptions);
+  const attention2 = option.name;
+  if (option.fallback) plan.attentionFallback = attention2;
   if (remote[f.attention] !== attention2) {
     const due = Date.parse(s.attentionChangedAt) + config.attentionDebounceSeconds * 1e3;
     if (s.attentionImmediate || issue.bind || remote[f.attention] === void 0 || now.getTime() >= due) plan.set[f.attention] = attention2;
@@ -8692,6 +8785,7 @@ async function flushOnce(id, now = () => /* @__PURE__ */ new Date()) {
   if (!projectCache.has(cacheKey)) projectCache.set(cacheKey, getProject(config.project.owner, config.project.number));
   const project = await projectCache.get(cacheKey);
   const boardOptions = config.board ? project.fields.get(config.board.field)?.options : void 0;
+  const attentionOptions = project.fields.get(config.fields.attention)?.options;
   const writes = [];
   const outcomes = /* @__PURE__ */ new Map();
   let retryAt;
@@ -8699,7 +8793,7 @@ async function flushOnce(id, now = () => /* @__PURE__ */ new Date()) {
     if (issue.lost) continue;
     if (issue.max === "abandoned" && !issue.release && !issue.bind) continue;
     const item = await getOrAddItem(project, parseIssueRef(key), fieldNames(config));
-    const plan = planIssue(config, snapshot, key, issue, item.values, boardOptions, now());
+    const plan = planIssue(config, snapshot, key, issue, item.values, boardOptions, now(), attentionOptions);
     outcomes.set(key, { plan, itemId: item.itemId, issueId: item.issueId });
     for (const [field, value] of Object.entries(plan.set)) {
       writes.push(value === null ? { itemId: item.itemId, field, clear: true } : project.fields.get(field)?.dataType === "SINGLE_SELECT" ? { itemId: item.itemId, field, option: value } : { itemId: item.itemId, field, text: value });
@@ -8778,6 +8872,8 @@ async function flushOnce(id, now = () => /* @__PURE__ */ new Date()) {
       }
       if (issue.card && published.get(key) === issue.card.at) issue.card = void 0;
     }
+    const fallback = [...outcomes.values()].find((o) => o.plan.attentionFallback && !o.plan.lost)?.plan.attentionFallback;
+    if (fallback) noticeFallbackOnce(s, config, snapshot.attention, fallback);
     if (!retryAt) s.attentionImmediate = false;
     s.flushedVersion = Math.max(s.flushedVersion, snapshot.version);
     return s;
@@ -8930,7 +9026,7 @@ async function stage(id, issueText, name, end, cwd = process.cwd()) {
   return { key, max: s.issues[key].max, active: s.issues[key].active };
 }
 async function attention(id, value) {
-  mutate(id, (s) => setAttention(s, value, /* @__PURE__ */ new Date(), true));
+  mutate(id, (s) => setExplicitAttention(s, value, /* @__PURE__ */ new Date()));
   await flushAndCheck(id);
 }
 async function abandon(id, issueText, cwd = process.cwd()) {
@@ -9011,14 +9107,28 @@ function readiness(config, prs, releases) {
   if (!release2) return { ready: false, reason: `merged (${list}), waiting for a release of ${config.validation.release.repo} after the merge` };
   return { ready: true, reason: `merged: ${list}; release ${release2.tagName} published after the merge` };
 }
+function attentionVerdict(config, attention2, heartbeat, now, agent) {
+  if (attention2 === "stopped") return void 0;
+  if (agent === "gone") return { to: "stopped", reason: "agent process is gone" };
+  const silent = `no activity since ${heartbeat ?? "ever"}`;
+  if (attention2 === "working" && isStale(config, heartbeat, now)) {
+    return agent === "alive" ? { to: "idle", reason: `${silent}, agent still running` } : { to: "stopped", reason: silent };
+  }
+  if (attention2 === "background" && agent === "unknown" && isStale(config, heartbeat, now, config.backgroundStaleMinutes)) {
+    return { to: "stopped", reason: silent };
+  }
+  return void 0;
+}
 async function sync(config, opts = {}) {
   const now = opts.now ?? /* @__PURE__ */ new Date();
   const f = config.fields;
   const project = await getProject(config.project.owner, config.project.number);
   const items = await listProjectItems(project, fieldNames(config));
   const boardOptions = config.board ? project.fields.get(config.board.field)?.options : void 0;
-  const report = { toValidation: [], waiting: [], stopped: [] };
+  const attentionOptions = project.fields.get(f.attention)?.options;
+  const report = { toValidation: [], waiting: [], idle: [], stopped: [], notes: [] };
   const writes = [];
+  let fallbackNoted = false;
   const cards = [];
   let releases;
   if (config.validation.ready === "release-after-merge" && items.some((i) => i.values[f.stage] === config.stages.review)) {
@@ -9050,18 +9160,19 @@ async function sync(config, opts = {}) {
     if (attention2 && attention2 !== config.attention.stopped) {
       const holder = v[f.session];
       const session = holder ? local.get(holder) : void 0;
-      let reason;
-      if (session?.agentPid && processes.length && !agentAlive(processes, session.agentPid)) {
-        reason = "agent process is gone";
-      } else if (attention2 === config.attention.working && isStale(config, v[f.heartbeat], now)) {
-        reason = `no activity since ${v[f.heartbeat] ?? "ever"}`;
-      }
-      if (reason) {
-        writes.push({ itemId: item.itemId, field: f.attention, option: config.attention.stopped });
-        report.stopped.push({ issue: key, reason });
+      const agent = session?.agentPid && processes.length ? agentAlive(processes, session.agentPid) ? "alive" : "gone" : "unknown";
+      const verdict = attentionVerdict(config, attentionFromName(config, attention2), v[f.heartbeat], now, agent);
+      if (verdict) {
+        const option = attentionOption(config, verdict.to, attentionOptions);
+        if (option.fallback && !fallbackNoted) {
+          report.notes.push(`field "${f.attention}" has no option "${config.attention[verdict.to]}": wrote "${option.name}" instead. Run \`ai-session-flow init\` to add the missing options.`);
+          fallbackNoted = true;
+        }
+        if (option.name !== attention2) writes.push({ itemId: item.itemId, field: f.attention, option: option.name });
+        report[verdict.to].push({ issue: key, reason: verdict.reason });
         if (session) {
           updateSession(session.id, (s) => {
-            if (s) s.attention = "stopped";
+            if (s) s.attention = verdict.to;
             return s;
           });
         }
@@ -9125,6 +9236,9 @@ function handleHook(input, script, now = /* @__PURE__ */ new Date()) {
     case "SessionStart":
       return { stdout: sessionStartContext(session, config, script) };
     case "UserPromptSubmit":
+      if (isPauseCommand(input.prompt)) {
+        return { stdout: JSON.stringify({ decision: "block", reason: "ai-session-flow: session paused on the board (\u{1F7E3}). Your next prompt resumes it." }) };
+      }
       return { stdout: takeNotices(session.id) };
     case "PostToolUse": {
       const notices = takeNotices(session.id);
@@ -9140,6 +9254,13 @@ function applyEvent(s, config, input, now) {
       setAttention(s, "working", now);
       return;
     case "UserPromptSubmit":
+      s.backgroundTurn = false;
+      if (isPauseCommand(input.prompt)) {
+        s.paused = true;
+        setAttention(s, "paused", now, true);
+        return;
+      }
+      s.paused = false;
       setAttention(s, "working", now);
       s.lastPrompt = oneLine(input.prompt) ?? s.lastPrompt;
       if (!Object.values(s.issues).some(usable)) {
@@ -9152,24 +9273,35 @@ function applyEvent(s, config, input, now) {
       setAttention(s, "waiting", now);
       return;
     case "Notification":
-      if (input.notification_type === "permission_prompt" || input.notification_type === "idle_prompt" || input.notification_type === "elicitation_dialog") {
+      if (input.notification_type === "permission_prompt" || input.notification_type === "elicitation_dialog") {
         setAttention(s, "waiting", now);
+      } else if (input.notification_type === "idle_prompt") {
+        if (s.paused) setAttention(s, "paused", now);
+        else if (s.attention === "background") touch(s, now);
+        else setAttention(s, "waiting", now);
       }
       return;
     case "Stop": {
-      setAttention(s, "waiting", now);
+      const value = attentionAtStop(s.paused, backgroundRunning(input.background_tasks, s.backgroundTurn));
+      setAttention(s, value, now, value === "paused");
+      s.backgroundTurn = false;
       for (const key of parseBindMarkers(input.last_assistant_message)) requestBind(s, key, { force: false, comment: true }, now);
-      const report = summarize(input.last_assistant_message);
-      for (const [key, issue] of Object.entries(s.issues)) {
-        if (issue.card && !issue.lost) queueCard(s, key, { request: s.lastPrompt, report }, now);
-      }
+      queueTurnCards(s, input, now);
       return;
     }
+    case "StopFailure":
+      setAttention(s, "waiting", now);
+      s.backgroundTurn = false;
+      queueTurnCards(s, input, now);
+      return;
     case "SessionEnd":
+      s.paused = false;
+      s.backgroundTurn = false;
       setAttention(s, "stopped", now, true);
       return;
     case "PostToolUse": {
       setAttention(s, "working", now);
+      if (startsBackground(input.tool_input, input.tool_response)) s.backgroundTurn = true;
       const shellCwd = input.cwd ?? s.cwd;
       for (const effect of classifyTool(input.tool_name ?? "", input.tool_input, compilePatterns(config.classify))) {
         const where = effect.kind === "edit" ? effect.path || shellCwd : effect.cwd ?? shellCwd;
@@ -9181,6 +9313,12 @@ function applyEvent(s, config, input, now) {
     }
     default:
       touch(s, now);
+  }
+}
+function queueTurnCards(s, input, now) {
+  const report = summarize(input.last_assistant_message);
+  for (const [key, issue] of Object.entries(s.issues)) {
+    if (issue.card && !issue.lost) queueCard(s, key, { request: s.lastPrompt, report }, now);
   }
 }
 function takeNotices(id) {
@@ -9255,7 +9393,26 @@ var STAGE_COLORS = {
   done: "GREEN",
   abandoned: "RED"
 };
-var ATTENTION_COLORS = { working: "GREEN", waiting: "YELLOW", stopped: "GRAY" };
+var ATTENTION_COLORS = {
+  working: "GREEN",
+  waiting: "YELLOW",
+  background: "BLUE",
+  paused: "PURPLE",
+  idle: "ORANGE",
+  stopped: "GRAY"
+};
+function mergeOptions(existing, wanted) {
+  const options = existing.map((o) => ({ id: o.id, name: o.name, color: o.color ?? "GRAY", description: o.description ?? "" }));
+  const added = [];
+  wanted.forEach((w, i) => {
+    if (options.some((o) => o.name === w.name)) return;
+    const later = new Set(wanted.slice(i + 1).map((x) => x.name));
+    const at = options.findIndex((o) => o.id && later.has(o.name));
+    options.splice(at < 0 ? options.length : at, 0, { name: w.name, color: w.color, description: "" });
+    added.push(w.name);
+  });
+  return { options, added };
+}
 async function init(config, dryRun = false) {
   const report = [];
   const project = await getProject(config.project.owner, config.project.number);
@@ -9272,8 +9429,12 @@ async function init(config, dryRun = false) {
     } else if (field.dataType !== "SINGLE_SELECT") {
       report.push(`ERROR field "${name}" exists but is ${field.dataType}, not single select`);
     } else {
-      const missing = options.filter((o) => !field.options?.some((x) => x.name === o.name)).map((o) => o.name);
-      report.push(missing.length ? `ERROR field "${name}" is missing options: ${missing.join(", ")}` : `ok field "${name}"`);
+      const merged = mergeOptions(field.options ?? [], options);
+      if (!merged.added.length) report.push(`ok field "${name}"`);
+      else {
+        if (!dryRun) await updateSingleSelectOptions(field, merged.options);
+        report.push(`${dryRun ? "would add" : "added"} options to field "${name}": ${merged.added.join(", ")} (existing options kept)`);
+      }
     }
   }
   for (const name of [config.fields.session, config.fields.heartbeat]) {
@@ -9319,8 +9480,9 @@ Usage: ai-session-flow <command> [options]
   focus <issue>                    set the issue for actions that have no branch
   stage <stage> [--issue <issue>] [--end]
                                    enter (or end, with --end) a stage: ${STAGES.join(", ")}
-  attention <working|waiting|stopped>
+  attention <${SETTABLE_ATTENTION.join("|")}>
                                    set the attention on every issue the session holds
+                                   (paused stays until the next prompt; idle is set by sync only)
   abandon [<issue>]                abandon the issue (default: branch or focus) and release the lock
   checkpoint [--issue <issue>] (--body <text> | --body-file <file>)
                                    rewrite this session's checkpoint comment and push the issue branch
@@ -9332,7 +9494,8 @@ Usage: ai-session-flow <command> [options]
   hook-flush                       send the session to GitHub from an async hook (JSON on stdin)
 
 Common options:
-  --session <id>                   session to act on (default: $AI_SESSION_FLOW_SESSION, then the last one used)
+  --session <id>                   session to act on (default: $AI_SESSION_FLOW_SESSION, then
+                                   $CLAUDE_CODE_SESSION_ID, then the last one used)
 
 Issues: owner/repo#N, repo#N, #N (current repo) or an issue URL.
 Config: .ai-session-flow.yml from the current folder upwards, or ~/.ai-session-flow/config.yml.`;
@@ -9428,7 +9591,7 @@ async function main(argv) {
     }
     case "attention": {
       const value = rest[0];
-      if (!value || !isAttention(value)) throw new Error("attention needs working, waiting or stopped.");
+      if (!value || !SETTABLE_ATTENTION.includes(value)) throw new Error(`attention needs one of: ${SETTABLE_ATTENTION.join(", ")}.`);
       await attention(sessionId(args), value);
       console.log(value);
       return 0;
@@ -9458,8 +9621,10 @@ async function main(argv) {
       else {
         for (const x of r.toValidation) console.log(`\u2192 validation  ${x.issue}  (${x.reason})`);
         for (const x of r.waiting) console.log(`  review      ${x.issue}  (${x.reason})`);
+        for (const x of r.idle) console.log(`\u{1F7E0} idle        ${x.issue}  (${x.reason})`);
         for (const x of r.stopped) console.log(`\u26AA stopped     ${x.issue}  (${x.reason})`);
-        if (!r.toValidation.length && !r.waiting.length && !r.stopped.length) console.log("nothing to change");
+        for (const n of r.notes) console.log(`note: ${n}`);
+        if (!r.toValidation.length && !r.waiting.length && !r.idle.length && !r.stopped.length) console.log("nothing to change");
       }
       return 0;
     }
@@ -9472,7 +9637,7 @@ async function main(argv) {
       if (!sessions.length) console.log("no sessions on this machine");
       for (const s of sessions) {
         const pending = s.version !== s.flushedVersion && Object.keys(s.issues).length ? "  (changes not on GitHub yet)" : "";
-        console.log(`${s.agent}:${s.machine}:${s.id}  ${s.attention}  last ${s.lastActivity}${pending}`);
+        console.log(`${s.agent}:${s.machine}:${s.id}  ${s.attention}${s.paused && s.attention !== "paused" ? " (paused)" : ""}  last ${s.lastActivity}${pending}`);
         for (const [key, i] of Object.entries(s.issues)) {
           const flags = [i.lost && "lost", i.bind && "bind pending", i.release && "release pending"].filter(Boolean).join(", ");
           console.log(`  ${key === s.focus ? "*" : " "} ${key}  ${i.max}${i.active.length ? ` (active: ${i.active.join(", ")})` : ""}${flags ? ` [${flags}]` : ""}`);

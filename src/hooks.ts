@@ -13,6 +13,7 @@ import { applyEffect, issueInPrompt, queueCard, queueLink, requestBind, setAtten
 import { toolStdout } from "./link.js";
 import { oneLine, parseBindMarkers, summarize } from "./card.js";
 import { loadSession, newSession, updateSession, type SessionState } from "./state.js";
+import { attentionAtStop, backgroundRunning, isPauseCommand, startsBackground } from "./attention.js";
 import { readFileSync } from "node:fs";
 
 export interface HookInput {
@@ -28,6 +29,10 @@ export interface HookInput {
   reason?: string;
   last_assistant_message?: string;
   prompt?: string;
+  /** Stop: the background tasks of the session (id, type, status, …); absent in older Claude Code. */
+  background_tasks?: unknown[];
+  /** StopFailure: the API error that ended the turn (rate_limit, server_error, …). */
+  error?: unknown;
 }
 
 export interface HookOutput {
@@ -66,6 +71,10 @@ export function handleHook(input: HookInput, script: string, now = new Date()): 
     case "SessionStart":
       return { stdout: sessionStartContext(session, config, script) };
     case "UserPromptSubmit":
+      // the pause command needs no model turn: stop the prompt here (zero tokens)
+      if (isPauseCommand(input.prompt)) {
+        return { stdout: JSON.stringify({ decision: "block", reason: "ai-session-flow: session paused on the board (🟣). Your next prompt resumes it." }) };
+      }
       return { stdout: takeNotices(session.id) };
     case "PostToolUse": {
       const notices = takeNotices(session.id);
@@ -76,12 +85,24 @@ export function handleHook(input: HookInput, script: string, now = new Date()): 
   }
 }
 
-function applyEvent(s: SessionState, config: Config, input: HookInput, now: Date): void {
+/**
+ * The local effect of one hook event (attention per spec §4, stages, card, bind). No network.
+ * Exported for the unit tests.
+ */
+export function applyEvent(s: SessionState, config: Config, input: HookInput, now: Date): void {
   switch (input.hook_event_name) {
     case "SessionStart":
       setAttention(s, "working", now);
       return;
     case "UserPromptSubmit":
+      s.backgroundTurn = false;
+      if (isPauseCommand(input.prompt)) {
+        // the pause command itself must not resume the session (D5)
+        s.paused = true;
+        setAttention(s, "paused", now, true);
+        return;
+      }
+      s.paused = false;
       setAttention(s, "working", now);
       s.lastPrompt = oneLine(input.prompt) ?? s.lastPrompt;
       // the person names the issue: bind it while the session has none
@@ -92,29 +113,43 @@ function applyEvent(s: SessionState, config: Config, input: HookInput, now: Date
       }
       return;
     case "PermissionRequest":
+      // someone is needed now, even in a paused session (the flag stays for the next end of turn)
       setAttention(s, "waiting", now);
       return;
     case "Notification":
-      if (input.notification_type === "permission_prompt" || input.notification_type === "idle_prompt" || input.notification_type === "elicitation_dialog") {
+      if (input.notification_type === "permission_prompt" || input.notification_type === "elicitation_dialog") {
         setAttention(s, "waiting", now);
+      } else if (input.notification_type === "idle_prompt") {
+        // "nobody typed for a while" says nothing new about a paused session or one waiting for its own work (D4)
+        if (s.paused) setAttention(s, "paused", now);
+        else if (s.attention === "background") touch(s, now);
+        else setAttention(s, "waiting", now);
       }
       return;
     case "Stop": {
-      setAttention(s, "waiting", now);
+      const value = attentionAtStop(s.paused, backgroundRunning(input.background_tasks, s.backgroundTurn));
+      // back to paused after a task re-invoked the agent: written at once, like the pause itself
+      setAttention(s, value, now, value === "paused");
+      s.backgroundTurn = false;
       // an explicit bind written in the reply (no tool call, nothing to approve)
       for (const key of parseBindMarkers(input.last_assistant_message)) requestBind(s, key, { force: false, comment: true }, now);
-      // the turn is over: the card of every issue whose stage advanced gets the request and the reply
-      const report = summarize(input.last_assistant_message);
-      for (const [key, issue] of Object.entries(s.issues)) {
-        if (issue.card && !issue.lost) queueCard(s, key, { request: s.lastPrompt, report }, now);
-      }
+      queueTurnCards(s, input, now);
       return;
     }
+    case "StopFailure":
+      // the turn ended with an API error: the person has to retry (D3)
+      setAttention(s, "waiting", now);
+      s.backgroundTurn = false;
+      queueTurnCards(s, input, now);
+      return;
     case "SessionEnd":
+      s.paused = false;
+      s.backgroundTurn = false;
       setAttention(s, "stopped", now, true);
       return;
     case "PostToolUse": {
       setAttention(s, "working", now);
+      if (startsBackground(input.tool_input, input.tool_response)) s.backgroundTurn = true;
       const shellCwd = input.cwd ?? s.cwd;
       for (const effect of classifyTool(input.tool_name ?? "", input.tool_input, compilePatterns(config.classify))) {
         const where = effect.kind === "edit" ? effect.path || shellCwd : (effect.cwd ?? shellCwd);
@@ -126,6 +161,14 @@ function applyEvent(s: SessionState, config: Config, input: HookInput, now: Date
     }
     default:
       touch(s, now);
+  }
+}
+
+/** The turn is over: the card of every issue whose stage advanced gets the request and the reply. */
+function queueTurnCards(s: SessionState, input: HookInput, now: Date): void {
+  const report = summarize(input.last_assistant_message);
+  for (const [key, issue] of Object.entries(s.issues)) {
+    if (issue.card && !issue.lost) queueCard(s, key, { request: s.lastPrompt, report }, now);
   }
 }
 
