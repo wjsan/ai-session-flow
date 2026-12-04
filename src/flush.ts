@@ -7,8 +7,20 @@ import { join } from "node:path";
 import { loadConfig, parseConfig, type Config } from "./config.js";
 import { parseIssueRef } from "./issue-ref.js";
 import { branchLine, publishCard } from "./card.js";
-import { forwardColumn, getOrAddItem, getProject, writeFields, type FieldWrite, type FieldValues, type ProjectInfo } from "./project.js";
+import { linkedBody, parsePullRequestUrl, type LinkRequest } from "./link.js";
+import {
+  findPullRequest,
+  forwardColumn,
+  getOrAddItem,
+  getProject,
+  updatePullRequestBody,
+  writeFields,
+  type FieldWrite,
+  type FieldValues,
+  type ProjectInfo,
+} from "./project.js";
 import { isStage, stageOrder, type ProgressStage, type Stage } from "./stages.js";
+import { claimLinks, queueCard } from "./local.js";
 import { isAlive, loadSession, safeName, sessionKey, sessionsDir, updateSession, type IssueState, type SessionState } from "./state.js";
 
 export function sessionConfig(s: SessionState): Config {
@@ -136,6 +148,70 @@ function startEvent(config: Config, s: SessionState, stage: Stage, previous?: { 
   return text;
 }
 
+/**
+ * Links the pull request queued after `gh pr create` to the issue (D1): found from the URL the
+ * command printed, else the most recent open one of the branch it ran on. Returns the card event
+ * when the body was edited; undefined when it already mentions the issue or was not found.
+ */
+async function linkPullRequest(config: Config, key: string, request: LinkRequest): Promise<string | undefined> {
+  const mode = config.link.pullRequest;
+  if (mode === "off") return undefined;
+  const byUrl = request.url ? parsePullRequestUrl(request.url) : undefined;
+  const [owner, repo] = request.repo?.split("/") ?? [];
+  const pr = byUrl
+    ? await findPullRequest(byUrl.owner, byUrl.repo, byUrl.number)
+    : owner && repo && request.branch
+      ? await findPullRequest(owner, repo, request.branch)
+      : undefined;
+  if (!pr) {
+    if (process.env.AI_SESSION_FLOW_DEBUG) console.error(`link ${key}: no pull request found for`, request);
+    return undefined;
+  }
+  const [prOwner, prRepo] = pr.repo.split("/");
+  const body = linkedBody(mode, pr.body, { owner: prOwner, repo: prRepo }, parseIssueRef(key));
+  if (body === undefined) return undefined;
+  await updatePullRequestBody(pr.id, body);
+  return `🔗 linked PR ${pr.repo}#${pr.number}`;
+}
+
+/**
+ * Links an issue's queued pull requests (from the flush snapshot). Each request is first claimed:
+ * taken out of the session under its lock, so whoever removes it links it (concurrent flushes
+ * never link twice; one attempt each, D4). Right after an edit, the card event is queued in the
+ * session on its own, so a failure later in the flush cannot lose it. Returns the issue's queued
+ * card after the last event, or undefined when nothing was linked. Never throws for a link.
+ */
+export async function linkQueued(
+  id: string,
+  key: string,
+  requests: readonly LinkRequest[],
+  link: (request: LinkRequest) => Promise<string | undefined>,
+  now: () => Date = () => new Date(),
+): Promise<IssueState["card"]> {
+  let claimed: LinkRequest[] = [];
+  updateSession(id, (s) => {
+    if (s) claimed = claimLinks(s, key, requests);
+    return s;
+  });
+  let card: IssueState["card"];
+  for (const request of claimed) {
+    let event: string | undefined;
+    try {
+      event = await link(request);
+    } catch (e) {
+      // a convenience: never fail the flush for it
+      if (process.env.AI_SESSION_FLOW_DEBUG) console.error(`link ${key}:`, e);
+      continue;
+    }
+    if (!event) continue;
+    updateSession(id, (s) => {
+      if (s && queueCard(s, key, { events: [event] }, now())) card = structuredClone(s.issues[key].card);
+      return s;
+    });
+  }
+  return card;
+}
+
 export interface FlushResult {
   /** Issues that lost their lock (messages). */
   lost: string[];
@@ -182,6 +258,15 @@ export async function flushOnce(id: string, now = () => new Date()): Promise<Flu
       o.plan.started = undefined;
     }
   }
+  // pull requests to link (link.pull_request): the card to publish now includes their events
+  const linkedCards = new Map<string, NonNullable<IssueState["card"]>>();
+  for (const [key, o] of outcomes) {
+    const requests = snapshot.issues[key].linkPrs;
+    if (!requests?.length || o.plan.lost) continue;
+    const card = await linkQueued(id, key, requests, (r) => linkPullRequest(config, key, r), now);
+    if (card) linkedCards.set(key, card);
+  }
+
   // the card (spec §8): when the turn is over (the report is the agent's last reply),
   // when a session took the issue, or when it was released
   const published = new Map<string, string>();
@@ -190,8 +275,9 @@ export async function flushOnce(id: string, now = () => new Date()): Promise<Flu
     if (o.plan.lost) continue;
     // mid-turn only the start of a session is published; the rest waits for the end of the turn
     // an explicit checkpoint (agents without hooks) is published right away
-    const turnOver = snapshot.attention !== "working" || !!issue.release || !!issue.card?.immediate;
-    const card = turnOver ? issue.card : undefined;
+    const queued = linkedCards.get(key) ?? issue.card;
+    const turnOver = snapshot.attention !== "working" || !!issue.release || !!queued?.immediate;
+    const card = turnOver ? queued : undefined;
     if (!card && !o.plan.started) continue;
     const max = o.plan.stages?.max ?? issue.max;
     const ref = parseIssueRef(key);
@@ -222,6 +308,7 @@ export async function flushOnce(id: string, now = () => new Date()): Promise<Flu
       if (o.plan.lost) {
         issue.lost = true;
         issue.bind = undefined;
+        issue.linkPrs = undefined;
         issue.active = [];
         s.notices.push(o.plan.lost);
         lost.push(o.plan.lost);

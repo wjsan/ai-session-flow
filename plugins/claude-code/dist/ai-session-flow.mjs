@@ -7370,6 +7370,275 @@ import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 
+// src/classify.ts
+var DEFAULT_RUN_PATTERNS = [
+  String.raw`\b(npm|pnpm|yarn|bun)\s+(run\s+)?(test|start|dev|build|serve)\b`,
+  String.raw`\bnpx\s+\S+`,
+  String.raw`\bnode\s+\S+`,
+  String.raw`\bdeno\s+(run|test|task)\b`,
+  String.raw`\bdotnet\s+(test|run|build|watch)\b`,
+  String.raw`\bcargo\s+(test|run|build|bench)\b`,
+  String.raw`\bgo\s+(test|run|build)\b`,
+  String.raw`\b(pytest|tox|nox)\b`,
+  String.raw`\bpython[\d.]*(\.exe)?\s+(-m\s+)?\S+`,
+  String.raw`\b(make|cmake|ninja|gradle|gradlew|mvn)\b`,
+  String.raw`\bpio\s+(run|test)\b`,
+  String.raw`\b(curl|wget|grpcurl|httpie|http)\s`,
+  String.raw`\bdocker(-compose)?\s+(run|compose|start|exec)\b`,
+  String.raw`\.(exe|sh|ps1|bat|cmd)\b`
+];
+var DEFAULT_REVIEW_PATTERNS = [String.raw`\bgh\s+pr\s+create\b`];
+var REDIRECT_PATTERN = String.raw`(^|[^\d&>])>>?\s*(?!&|/dev/null\b|\$null\b|nul\b)["']?[\w.~/\\-]`;
+var DEFAULT_COMMIT_PATTERNS = [
+  String.raw`\bgit\s+(-C\s+\S+\s+)?commit\b`,
+  String.raw`\b(sed|perl)\s+(-\w+\s+)*-i`,
+  String.raw`\|\s*tee\b`,
+  String.raw`\b(Set-Content|Add-Content|Out-File)\b`
+];
+var DEFAULT_SWITCH_PATTERNS = [String.raw`\bgit\s+(-C\s+\S+\s+)?(checkout|switch)\b`, String.raw`\bgh\s+issue\s+develop\b`];
+var SELF = /ai-session-flow\.mjs|\bai-session-flow\s+(init|start|bind|focus|stage|attention|abandon|status|flush|hook|hook-flush|help|version)\b/;
+var EDIT_TOOLS = /* @__PURE__ */ new Set(["Edit", "Write", "MultiEdit", "NotebookEdit"]);
+var SHELL_TOOLS = /* @__PURE__ */ new Set(["Bash", "PowerShell"]);
+function compilePatterns(extra = {}) {
+  const compile = (list) => list.map((p) => new RegExp(p, "i"));
+  return {
+    run: compile([...DEFAULT_RUN_PATTERNS, ...extra.run ?? []]),
+    review: compile([...DEFAULT_REVIEW_PATTERNS, ...extra.review ?? []]),
+    commit: compile(DEFAULT_COMMIT_PATTERNS),
+    redirect: new RegExp(REDIRECT_PATTERN, "i"),
+    switch: compile(DEFAULT_SWITCH_PATTERNS)
+  };
+}
+function leadingCd(command) {
+  const m = /^\s*(?:cd|Set-Location|pushd)\s+("([^"]+)"|'([^']+)'|(\S+))\s*(?:&&|;)/i.exec(command);
+  const dir = m?.[2] ?? m?.[3] ?? m?.[4];
+  if (!dir) return void 0;
+  return process.platform === "win32" ? dir.replace(/^\/([a-zA-Z])(\/|$)/, (_, d) => `${d.toUpperCase()}:/`) : dir;
+}
+var LAUNCHER = /(?:\b(?:ba|z|da|k)?sh(?:\.exe)?\s+(?:-\w+\s+)*-c|\bcmd(?:\.exe)?\s+\/[ck]|\b(?:pwsh|powershell)(?:\.exe)?\s+(?:-\w+\s+)*-(?:c|command)|\bssh\s+(?:-\S+\s+)*\S+)\s*$/i;
+var HEREDOC = /(?<![<\w\d)])<<(?!<)-?\s*(?:\\|(['"]))?([A-Za-z_][\w.-]*)\1?/g;
+function maskQuoted(command, shell = "posix") {
+  const esc = shell === "powershell" ? "`" : "\\";
+  const lines = command.split(/\r?\n/);
+  const out = [];
+  let line = "";
+  let i = 0;
+  let row = 0;
+  let text = lines[0] ?? "";
+  const ends = [];
+  let hereString;
+  const nextLine = () => {
+    out.push(line);
+    line = "";
+    row += 1;
+    if (row >= lines.length) return false;
+    while (ends.length && row < lines.length) {
+      const end = ends[0];
+      const l = end.tabs ? lines[row].replace(/^\t+/, "") : lines[row];
+      if (l.trim() === end.word) ends.shift();
+      row += 1;
+    }
+    if (hereString) {
+      while (row < lines.length && !lines[row].startsWith(hereString)) row += 1;
+      line += lines[row]?.slice(0, 2) ?? "";
+      text = lines[row]?.slice(2) ?? "";
+      hereString = void 0;
+      i = 0;
+      return row < lines.length;
+    }
+    if (row >= lines.length) return false;
+    text = lines[row];
+    i = 0;
+    return true;
+  };
+  for (; ; ) {
+    if (i >= text.length) {
+      if (!nextLine()) break;
+      continue;
+    }
+    const c = text[i];
+    if (c === esc) {
+      line += text.slice(i, i + 2);
+      i += 2;
+      continue;
+    }
+    if (c === "#" && (i === 0 || /\s/.test(text[i - 1]))) {
+      i = text.length;
+      continue;
+    }
+    if (c === "@" && (text[i + 1] === "'" || text[i + 1] === '"') && text.slice(i + 2).trim() === "") {
+      line += `@${text[i + 1]}`;
+      hereString = `${text[i + 1]}@`;
+      i = text.length;
+      continue;
+    }
+    if (c === "'" || c === '"') {
+      let content = "";
+      let j = i + 1;
+      let closed = false;
+      for (; ; ) {
+        if (j >= text.length) {
+          if (row + 1 >= lines.length) break;
+          row += 1;
+          text = lines[row];
+          content += "\n";
+          j = 0;
+          continue;
+        }
+        const d = text[j];
+        if (c === '"' && d === esc && j + 1 < text.length) {
+          content += text.slice(j, j + 2);
+          j += 2;
+          continue;
+        }
+        if (d === c) {
+          closed = true;
+          break;
+        }
+        content += d;
+        j += 1;
+      }
+      const inner = LAUNCHER.test(line) ? maskQuoted(content, /cmd|pwsh|powershell/i.test(line.slice(-40)) ? "powershell" : "posix") : "Q";
+      line += `${c}${inner}${closed ? c : ""}`;
+      i = j + 1;
+      continue;
+    }
+    if (c === "<") {
+      HEREDOC.lastIndex = i;
+      const m = HEREDOC.exec(text);
+      if (m && m.index === i && !/\$\(\([^)]*$/.test(line)) {
+        ends.push({ word: m[2], tabs: text.slice(i + 2, i + 3) === "-" });
+        line += m[0].replace(/['"\\]/g, "");
+        i += m[0].length;
+        continue;
+      }
+    }
+    line += c;
+    i += 1;
+  }
+  return out.join("\n");
+}
+function classifyTool(toolName, input, patterns) {
+  if (!input) return [];
+  if (EDIT_TOOLS.has(toolName)) {
+    const path = input.file_path ?? input.notebook_path;
+    return typeof path === "string" ? [{ kind: "edit", path }] : [];
+  }
+  if (!SHELL_TOOLS.has(toolName)) return [];
+  const command = input.command;
+  if (typeof command !== "string" || SELF.test(command)) return [];
+  const cwd = leadingCd(command);
+  const effects = [];
+  if (patterns.switch.some((r) => r.test(command))) effects.push({ kind: "switch", cwd });
+  if (patterns.commit.some((r) => r.test(command)) || patterns.redirect.test(maskQuoted(command, toolName === "PowerShell" ? "powershell" : "posix"))) effects.push({ kind: "edit", path: cwd ?? "" });
+  if (patterns.run.some((r) => r.test(command))) effects.push({ kind: "run", command, cwd });
+  if (patterns.review.some((r) => r.test(command))) effects.push({ kind: "review", command, cwd });
+  return effects;
+}
+
+// src/issue-ref.ts
+function formatRef(ref) {
+  return `${ref.owner}/${ref.repo}#${ref.number}`;
+}
+function parseRemoteUrl(url) {
+  const m = /github\.com[:/]([^/]+)\/([^/]+?)(?:\.git)?\/?$/.exec(url.trim());
+  return m ? { owner: m[1], repo: m[2] } : void 0;
+}
+function parseIssueRef(text, here2) {
+  const value = text.trim();
+  let m = /^https:\/\/github\.com\/([^/]+)\/([^/]+)\/issues\/(\d+)/.exec(value);
+  if (m) return { owner: m[1], repo: m[2], number: Number(m[3]) };
+  m = /^([^/#\s]+)\/([^/#\s]+)#(\d+)$/.exec(value);
+  if (m) return { owner: m[1], repo: m[2], number: Number(m[3]) };
+  m = /^([^/#\s]+)#(\d+)$/.exec(value);
+  if (m) {
+    if (!here2) throw new Error(`"${value}": cannot tell the owner outside a GitHub repository; use owner/repo#N.`);
+    return { owner: here2.owner, repo: m[1], number: Number(m[2]) };
+  }
+  m = /^#?(\d+)$/.exec(value);
+  if (m) {
+    if (!here2) throw new Error(`"${value}": not inside a GitHub repository; use owner/repo#N.`);
+    return { owner: here2.owner, repo: here2.repo, number: Number(m[1]) };
+  }
+  throw new Error(`"${value}" is not an issue reference (owner/repo#N, #N or an issue URL).`);
+}
+function issueFromBranch(branch, pattern) {
+  const m = new RegExp(pattern).exec(branch);
+  return m?.[1] ? Number(m[1]) : void 0;
+}
+
+// src/link.ts
+var LINK_MODES = ["off", "refs", "closes"];
+function linkKey(r) {
+  return r.url ?? `${r.repo ?? ""}@${r.branch ?? ""}`;
+}
+function createsPullRequest(command, shell = "posix") {
+  const masked = maskQuoted(command, shell);
+  return DEFAULT_REVIEW_PATTERNS.some((p) => new RegExp(p, "i").test(masked));
+}
+function pickPullRequest(nodes, headRepo) {
+  return nodes.find((n) => n.headRepository?.nameWithOwner.toLowerCase() === headRepo.toLowerCase());
+}
+function toolStdout(response) {
+  if (typeof response === "string") return response;
+  if (response && typeof response === "object") {
+    const out = response.stdout ?? response.output;
+    if (typeof out === "string") return out;
+  }
+  return void 0;
+}
+function pullRequestUrl(text) {
+  if (!text) return void 0;
+  const all = [...text.matchAll(/https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/\d+/g)];
+  return all.at(-1)?.[0];
+}
+function parsePullRequestUrl(url) {
+  const m = /github\.com\/([\w.-]+)\/([\w.-]+)\/pull\/(\d+)/.exec(url);
+  return m ? { owner: m[1], repo: m[2], number: Number(m[3]) } : void 0;
+}
+function escape(text) {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+function mentionsIssue(body, prRepo, issue) {
+  if (!body) return false;
+  const text = body.replace(/<!--[\s\S]*?(?:-->|$)/g, " ");
+  const owner = escape(issue.owner);
+  const repo = escape(issue.repo);
+  const n = issue.number;
+  if (new RegExp(`(?<![\\w./-])${owner}/${repo}#${n}(?!\\w)`, "i").test(text)) return true;
+  if (new RegExp(`(?<![\\w.-])github\\.com/${owner}/${repo}/issues/${n}(?!\\w)`, "i").test(text)) return true;
+  const sameRepo = prRepo.owner.toLowerCase() === issue.owner.toLowerCase() && prRepo.repo.toLowerCase() === issue.repo.toLowerCase();
+  if (!sameRepo) return false;
+  return new RegExp(`(?<![\\w/#.&-])#${n}(?!\\w)`).test(text) || new RegExp(`(?<![\\w./-])GH-${n}(?!\\w)`).test(text);
+}
+function linkLine(mode, issue) {
+  return `${mode === "closes" ? "Closes" : "Refs"} ${formatRef(issue)}`;
+}
+function openFence(text) {
+  let open;
+  for (const line of text.split(/\r?\n/)) {
+    const m = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+    if (!m) continue;
+    const char = m[1][0];
+    if (!open) {
+      if (char === "`" && m[2].includes("`")) continue;
+      open = { char, length: m[1].length };
+    } else if (char === open.char && m[1].length >= open.length && !m[2].trim()) {
+      open = void 0;
+    }
+  }
+  return open && open.char.repeat(open.length);
+}
+function linkedBody(mode, body, prRepo, issue) {
+  if (mode === "off" || mentionsIssue(body, prRepo, issue)) return void 0;
+  const line = linkLine(mode, issue);
+  const text = (body ?? "").replace(/(?:\r?\n[ \t]*)+$/, "");
+  if (!text.trim()) return line;
+  const eol = text.includes("\r\n") ? "\r\n" : "\n";
+  const fence = openFence(text);
+  return `${text}${eol}${fence ? `${fence}${eol}` : ""}${eol}${line}`;
+}
+
 // src/stages.ts
 var STAGES = [
   "planning",
@@ -7481,6 +7750,10 @@ function parseConfig(text, path) {
   if (ready === "release-after-merge" && (!raw.validation?.release?.repo || !raw.validation?.release?.tag)) {
     throw new ConfigError(`${path}: validation.release.repo and validation.release.tag are required for release-after-merge.`);
   }
+  const pullRequest = raw.link?.pull_request === false ? "off" : raw.link?.pull_request ?? "off";
+  if (!LINK_MODES.includes(pullRequest)) {
+    throw new ConfigError(`${path}: link.pull_request must be "off", "refs" or "closes".`);
+  }
   return {
     path,
     project: { owner, number },
@@ -7506,44 +7779,14 @@ function parseConfig(text, path) {
     classify: {
       run: Array.isArray(raw.classify?.run) ? raw.classify.run.map(String) : [],
       review: Array.isArray(raw.classify?.review) ? raw.classify.review.map(String) : []
-    }
+    },
+    link: { pullRequest }
   };
 }
 
 // src/flush.ts
 import { closeSync as closeSync2, openSync as openSync2, readFileSync as readFileSync4, unlinkSync as unlinkSync2, writeFileSync as writeFileSync2 } from "node:fs";
 import { join as join4 } from "node:path";
-
-// src/issue-ref.ts
-function formatRef(ref) {
-  return `${ref.owner}/${ref.repo}#${ref.number}`;
-}
-function parseRemoteUrl(url) {
-  const m = /github\.com[:/]([^/]+)\/([^/]+?)(?:\.git)?\/?$/.exec(url.trim());
-  return m ? { owner: m[1], repo: m[2] } : void 0;
-}
-function parseIssueRef(text, here2) {
-  const value = text.trim();
-  let m = /^https:\/\/github\.com\/([^/]+)\/([^/]+)\/issues\/(\d+)/.exec(value);
-  if (m) return { owner: m[1], repo: m[2], number: Number(m[3]) };
-  m = /^([^/#\s]+)\/([^/#\s]+)#(\d+)$/.exec(value);
-  if (m) return { owner: m[1], repo: m[2], number: Number(m[3]) };
-  m = /^([^/#\s]+)#(\d+)$/.exec(value);
-  if (m) {
-    if (!here2) throw new Error(`"${value}": cannot tell the owner outside a GitHub repository; use owner/repo#N.`);
-    return { owner: here2.owner, repo: m[1], number: Number(m[2]) };
-  }
-  m = /^#?(\d+)$/.exec(value);
-  if (m) {
-    if (!here2) throw new Error(`"${value}": not inside a GitHub repository; use owner/repo#N.`);
-    return { owner: here2.owner, repo: here2.repo, number: Number(m[1]) };
-  }
-  throw new Error(`"${value}" is not an issue reference (owner/repo#N, #N or an issue URL).`);
-}
-function issueFromBranch(branch, pattern) {
-  const m = new RegExp(pattern).exec(branch);
-  return m?.[1] ? Number(m[1]) : void 0;
-}
 
 // src/card.ts
 import { execFileSync as execFileSync2 } from "node:child_process";
@@ -7985,6 +8228,180 @@ async function latestReleases(repo, count = 30) {
   );
   return (data.repository?.releases.nodes ?? []).filter((r) => !r.isDraft && r.publishedAt).map((r) => ({ tagName: r.tagName, publishedAt: r.publishedAt }));
 }
+var PR_BODY_FIELDS = "id number url body repository { nameWithOwner }";
+async function findPullRequest(owner, repo, which) {
+  let pr;
+  if (typeof which === "number") {
+    const data = await graphql(
+      `query($owner: String!, $repo: String!, $number: Int!) {
+        repository(owner: $owner, name: $repo) { pullRequest(number: $number) { ${PR_BODY_FIELDS} } }
+      }`,
+      { owner, repo, number: which }
+    );
+    pr = data.repository?.pullRequest;
+  } else {
+    const data = await graphql(
+      `query($owner: String!, $repo: String!, $head: String!) {
+        repository(owner: $owner, name: $repo) {
+          pullRequests(headRefName: $head, states: OPEN, first: 10, orderBy: { field: CREATED_AT, direction: DESC }) {
+            nodes { ${PR_BODY_FIELDS} headRepository { nameWithOwner } }
+          }
+        }
+      }`,
+      { owner, repo, head: which }
+    );
+    pr = pickPullRequest(data.repository?.pullRequests.nodes ?? [], `${owner}/${repo}`);
+  }
+  return pr ? { id: pr.id, repo: pr.repository.nameWithOwner, number: pr.number, url: pr.url, body: pr.body ?? "" } : void 0;
+}
+async function updatePullRequestBody(id, body) {
+  await graphql(`mutation($id: ID!, $b: String!) { updatePullRequest(input: { pullRequestId: $id, body: $b }) { clientMutationId } }`, { id, b: body });
+}
+
+// src/local.ts
+function touch(s, now) {
+  s.lastActivity = now.toISOString();
+  s.version += 1;
+}
+function setAttention(s, value, now, immediate = false) {
+  if (s.attention !== value) {
+    s.attention = value;
+    s.attentionChangedAt = now.toISOString();
+  }
+  if (immediate) s.attentionImmediate = true;
+  touch(s, now);
+}
+function usable(issue) {
+  return !!issue && !issue.lost && issue.max !== "abandoned";
+}
+function requestBind(s, key, opts, now) {
+  const current = s.issues[key];
+  if (usable(current) && !opts.force) {
+    s.focus ??= key;
+    touch(s, now);
+    return;
+  }
+  s.issues[key] = {
+    max: "planning",
+    active: ["planning"],
+    bind: opts,
+    itemId: current?.itemId,
+    issueId: current?.issueId
+  };
+  s.focus ??= key;
+  queueCard(s, key, {}, now);
+}
+function applyStage(s, key, stage2, now, end = false, names) {
+  const issue = s.issues[key];
+  if (!issue) throw new Error(`${key} is not bound to this session.`);
+  if (!usable(issue)) throw new Error(`${key} was abandoned or taken over by another session; bind it again to resume.`);
+  const from = issue.max;
+  const progress = end ? endStage({ max: issue.max, active: issue.active }, stage2) : enterStage({ max: issue.max, active: issue.active }, stage2);
+  issue.max = progress.max;
+  issue.active = progress.active;
+  touch(s, now);
+  if (from !== issue.max && !issue.bind) queueCard(s, key, { events: [`${names?.[from] ?? from} \u2192 ${names?.[issue.max] ?? issue.max}`] }, now);
+}
+function requestRelease(s, key, now) {
+  const issue = s.issues[key];
+  if (!usable(issue)) throw new Error(`${key} is not held by this session.`);
+  issue.release = true;
+  queueCard(s, key, { events: [`session \`${s.agent}:${s.machine}:${s.id}\` abandoned the issue`] }, now);
+  issue.max = "abandoned";
+  issue.active = [];
+  if (s.focus === key) s.focus = void 0;
+  touch(s, now);
+}
+function issueForGit(s, config, git, now) {
+  if (git?.branch && git.owner && git.repo) {
+    const number = issueFromBranch(git.branch, config.branchPattern);
+    if (number && tracksRepo(config, git.owner, git.repo)) {
+      const key = formatRef({ owner: git.owner, repo: git.repo, number });
+      const issue = s.issues[key];
+      if (!issue) requestBind(s, key, { force: false, comment: true }, now);
+      if (!issue || usable(issue)) {
+        s.issues[key].root = git.root;
+        return key;
+      }
+    }
+  }
+  return s.focus && usable(s.issues[s.focus]) ? s.focus : void 0;
+}
+function tracksRepo(config, owner, repo) {
+  if (config.repos) return config.repos.some((r) => r.toLowerCase() === `${owner}/${repo}`.toLowerCase());
+  return owner.toLowerCase() === config.project.owner.toLowerCase();
+}
+function stageForEffect(issue, effect) {
+  if (effect.kind === "switch") return void 0;
+  if (effect.kind === "edit") return "implementation";
+  if (effect.kind === "review") return "review";
+  const max = issue.max === "abandoned" ? "planning" : issue.max;
+  if (stageOrder(max) >= stageOrder("review")) return void 0;
+  const changedCode = stageOrder(max) >= stageOrder("implementation") || issue.active.includes("implementation");
+  return changedCode ? "testing" : "experimentation";
+}
+function applyEffect(s, config, effect, git, now) {
+  if (effect.kind === "edit" && !git) return void 0;
+  const key = issueForGit(s, config, git, now);
+  if (!key) return void 0;
+  const issue = s.issues[key];
+  const stage2 = stageForEffect(issue, effect);
+  if (!stage2) return key;
+  const before = `${issue.max}|${issue.active.join(",")}`;
+  const from = issue.max;
+  const progress = enterStage({ max: issue.max, active: issue.active }, stage2);
+  issue.max = progress.max;
+  issue.active = progress.active;
+  if (`${issue.max}|${issue.active.join(",")}` !== before) touch(s, now);
+  if (from !== issue.max && !issue.bind) queueCard(s, key, { events: [`${config.stages[from]} \u2192 ${config.stages[issue.max]}`] }, now);
+  return key;
+}
+function queueLink(s, config, key, command, stdout, git, now, shell = "posix") {
+  const issue = key ? s.issues[key] : void 0;
+  if (config.link.pullRequest === "off" || !usable(issue) || !createsPullRequest(command, shell)) return false;
+  const request = {
+    url: pullRequestUrl(stdout),
+    repo: git?.owner && git.repo ? `${git.owner}/${git.repo}` : void 0,
+    branch: git?.branch,
+    at: now.toISOString()
+  };
+  const same = linkKey(request);
+  issue.linkPrs = [...(issue.linkPrs ?? []).filter((r) => linkKey(r) !== same), request];
+  touch(s, now);
+  return true;
+}
+function claimLinks(s, key, requests) {
+  const issue = s.issues[key];
+  if (!issue?.linkPrs?.length) return [];
+  const wanted = new Set(requests.map((r) => `${linkKey(r)}|${r.at}`));
+  const claimed = issue.linkPrs.filter((r) => wanted.has(`${linkKey(r)}|${r.at}`));
+  const rest = issue.linkPrs.filter((r) => !wanted.has(`${linkKey(r)}|${r.at}`));
+  issue.linkPrs = rest.length ? rest : void 0;
+  return claimed;
+}
+function queueCard(s, key, u, now) {
+  const issue = s.issues[key];
+  if (!issue || issue.lost) return false;
+  const card = issue.card ?? { events: [], at: now.toISOString() };
+  card.events.push(...u.events ?? []);
+  if (u.request !== void 0) card.request = u.request;
+  if (u.report !== void 0) card.report = u.report;
+  if (u.notify) card.notify = true;
+  if (u.immediate) card.immediate = true;
+  card.at = now.toISOString();
+  issue.card = card;
+  touch(s, now);
+  return true;
+}
+function issueInPrompt(prompt, here2, config) {
+  if (!prompt) return void 0;
+  const found = [];
+  for (const m of prompt.matchAll(/github\.com\/([\w.-]+)\/([\w.-]+)\/issues\/(\d+)/g)) found.push({ owner: m[1], repo: m[2], number: Number(m[3]) });
+  for (const m of prompt.matchAll(/(?<![\w/])([\w.-]+)\/([\w.-]+)#(\d+)\b/g)) found.push({ owner: m[1], repo: m[2], number: Number(m[3]) });
+  if (here2) for (const m of prompt.matchAll(/(?<![\w/#])#(\d+)\b/g)) found.push({ ...here2, number: Number(m[1]) });
+  const first = found.find((r) => tracksRepo(config, r.owner, r.repo));
+  return first ? formatRef(first) : void 0;
+}
 
 // src/state.ts
 import { randomUUID } from "node:crypto";
@@ -8047,6 +8464,14 @@ function migrate(s) {
   s.version ??= 0;
   s.flushedVersion ??= 0;
   s.notices ??= [];
+  for (const issue of Object.values(s.issues ?? {})) {
+    const old = issue.linkPr;
+    if (old) {
+      const { url, repo, branch, at } = old;
+      issue.linkPrs = [...issue.linkPrs ?? [], { url, repo, branch, at }];
+      delete issue.linkPr;
+    }
+  }
   return s;
 }
 function writeSession(session) {
@@ -8219,6 +8644,45 @@ function startEvent(config, s, stage2, previous) {
   if (previous) text += ` \u2014 took over from \`${previous.key}\` (${previous.how === "stale" ? "ended or inactive" : "forced"})`;
   return text;
 }
+async function linkPullRequest(config, key, request) {
+  const mode = config.link.pullRequest;
+  if (mode === "off") return void 0;
+  const byUrl = request.url ? parsePullRequestUrl(request.url) : void 0;
+  const [owner, repo] = request.repo?.split("/") ?? [];
+  const pr = byUrl ? await findPullRequest(byUrl.owner, byUrl.repo, byUrl.number) : owner && repo && request.branch ? await findPullRequest(owner, repo, request.branch) : void 0;
+  if (!pr) {
+    if (process.env.AI_SESSION_FLOW_DEBUG) console.error(`link ${key}: no pull request found for`, request);
+    return void 0;
+  }
+  const [prOwner, prRepo] = pr.repo.split("/");
+  const body = linkedBody(mode, pr.body, { owner: prOwner, repo: prRepo }, parseIssueRef(key));
+  if (body === void 0) return void 0;
+  await updatePullRequestBody(pr.id, body);
+  return `\u{1F517} linked PR ${pr.repo}#${pr.number}`;
+}
+async function linkQueued(id, key, requests, link, now = () => /* @__PURE__ */ new Date()) {
+  let claimed = [];
+  updateSession(id, (s) => {
+    if (s) claimed = claimLinks(s, key, requests);
+    return s;
+  });
+  let card;
+  for (const request of claimed) {
+    let event;
+    try {
+      event = await link(request);
+    } catch (e) {
+      if (process.env.AI_SESSION_FLOW_DEBUG) console.error(`link ${key}:`, e);
+      continue;
+    }
+    if (!event) continue;
+    updateSession(id, (s) => {
+      if (s && queueCard(s, key, { events: [event] }, now())) card = structuredClone(s.issues[key].card);
+      return s;
+    });
+  }
+  return card;
+}
 var projectCache = /* @__PURE__ */ new Map();
 async function flushOnce(id, now = () => /* @__PURE__ */ new Date()) {
   const snapshot = loadSession(id);
@@ -8251,12 +8715,20 @@ async function flushOnce(id, now = () => /* @__PURE__ */ new Date()) {
       o.plan.started = void 0;
     }
   }
+  const linkedCards = /* @__PURE__ */ new Map();
+  for (const [key, o] of outcomes) {
+    const requests = snapshot.issues[key].linkPrs;
+    if (!requests?.length || o.plan.lost) continue;
+    const card = await linkQueued(id, key, requests, (r) => linkPullRequest(config, key, r), now);
+    if (card) linkedCards.set(key, card);
+  }
   const published = /* @__PURE__ */ new Map();
   for (const [key, o] of outcomes) {
     const issue = snapshot.issues[key];
     if (o.plan.lost) continue;
-    const turnOver = snapshot.attention !== "working" || !!issue.release || !!issue.card?.immediate;
-    const card = turnOver ? issue.card : void 0;
+    const queued = linkedCards.get(key) ?? issue.card;
+    const turnOver = snapshot.attention !== "working" || !!issue.release || !!queued?.immediate;
+    const card = turnOver ? queued : void 0;
     if (!card && !o.plan.started) continue;
     const max = o.plan.stages?.max ?? issue.max;
     const ref = parseIssueRef(key);
@@ -8286,6 +8758,7 @@ async function flushOnce(id, now = () => /* @__PURE__ */ new Date()) {
       if (o.plan.lost) {
         issue.lost = true;
         issue.bind = void 0;
+        issue.linkPrs = void 0;
         issue.active = [];
         s.notices.push(o.plan.lost);
         lost.push(o.plan.lost);
@@ -8381,128 +8854,6 @@ async function flushUntilClean(id) {
       await sleep(MIN_INTERVAL_MS * 2 ** failures);
     }
   }
-}
-
-// src/local.ts
-function touch(s, now) {
-  s.lastActivity = now.toISOString();
-  s.version += 1;
-}
-function setAttention(s, value, now, immediate = false) {
-  if (s.attention !== value) {
-    s.attention = value;
-    s.attentionChangedAt = now.toISOString();
-  }
-  if (immediate) s.attentionImmediate = true;
-  touch(s, now);
-}
-function usable(issue) {
-  return !!issue && !issue.lost && issue.max !== "abandoned";
-}
-function requestBind(s, key, opts, now) {
-  const current = s.issues[key];
-  if (usable(current) && !opts.force) {
-    s.focus ??= key;
-    touch(s, now);
-    return;
-  }
-  s.issues[key] = {
-    max: "planning",
-    active: ["planning"],
-    bind: opts,
-    itemId: current?.itemId,
-    issueId: current?.issueId
-  };
-  s.focus ??= key;
-  queueCard(s, key, {}, now);
-}
-function applyStage(s, key, stage2, now, end = false, names) {
-  const issue = s.issues[key];
-  if (!issue) throw new Error(`${key} is not bound to this session.`);
-  if (!usable(issue)) throw new Error(`${key} was abandoned or taken over by another session; bind it again to resume.`);
-  const from = issue.max;
-  const progress = end ? endStage({ max: issue.max, active: issue.active }, stage2) : enterStage({ max: issue.max, active: issue.active }, stage2);
-  issue.max = progress.max;
-  issue.active = progress.active;
-  touch(s, now);
-  if (from !== issue.max && !issue.bind) queueCard(s, key, { events: [`${names?.[from] ?? from} \u2192 ${names?.[issue.max] ?? issue.max}`] }, now);
-}
-function requestRelease(s, key, now) {
-  const issue = s.issues[key];
-  if (!usable(issue)) throw new Error(`${key} is not held by this session.`);
-  issue.release = true;
-  queueCard(s, key, { events: [`session \`${s.agent}:${s.machine}:${s.id}\` abandoned the issue`] }, now);
-  issue.max = "abandoned";
-  issue.active = [];
-  if (s.focus === key) s.focus = void 0;
-  touch(s, now);
-}
-function issueForGit(s, config, git, now) {
-  if (git?.branch && git.owner && git.repo) {
-    const number = issueFromBranch(git.branch, config.branchPattern);
-    if (number && tracksRepo(config, git.owner, git.repo)) {
-      const key = formatRef({ owner: git.owner, repo: git.repo, number });
-      const issue = s.issues[key];
-      if (!issue) requestBind(s, key, { force: false, comment: true }, now);
-      if (!issue || usable(issue)) {
-        s.issues[key].root = git.root;
-        return key;
-      }
-    }
-  }
-  return s.focus && usable(s.issues[s.focus]) ? s.focus : void 0;
-}
-function tracksRepo(config, owner, repo) {
-  if (config.repos) return config.repos.some((r) => r.toLowerCase() === `${owner}/${repo}`.toLowerCase());
-  return owner.toLowerCase() === config.project.owner.toLowerCase();
-}
-function stageForEffect(issue, effect) {
-  if (effect.kind === "switch") return void 0;
-  if (effect.kind === "edit") return "implementation";
-  if (effect.kind === "review") return "review";
-  const max = issue.max === "abandoned" ? "planning" : issue.max;
-  if (stageOrder(max) >= stageOrder("review")) return void 0;
-  const changedCode = stageOrder(max) >= stageOrder("implementation") || issue.active.includes("implementation");
-  return changedCode ? "testing" : "experimentation";
-}
-function applyEffect(s, config, effect, git, now) {
-  if (effect.kind === "edit" && !git) return void 0;
-  const key = issueForGit(s, config, git, now);
-  if (!key) return void 0;
-  const issue = s.issues[key];
-  const stage2 = stageForEffect(issue, effect);
-  if (!stage2) return key;
-  const before = `${issue.max}|${issue.active.join(",")}`;
-  const from = issue.max;
-  const progress = enterStage({ max: issue.max, active: issue.active }, stage2);
-  issue.max = progress.max;
-  issue.active = progress.active;
-  if (`${issue.max}|${issue.active.join(",")}` !== before) touch(s, now);
-  if (from !== issue.max && !issue.bind) queueCard(s, key, { events: [`${config.stages[from]} \u2192 ${config.stages[issue.max]}`] }, now);
-  return key;
-}
-function queueCard(s, key, u, now) {
-  const issue = s.issues[key];
-  if (!issue || issue.lost) return false;
-  const card = issue.card ?? { events: [], at: now.toISOString() };
-  card.events.push(...u.events ?? []);
-  if (u.request !== void 0) card.request = u.request;
-  if (u.report !== void 0) card.report = u.report;
-  if (u.notify) card.notify = true;
-  if (u.immediate) card.immediate = true;
-  card.at = now.toISOString();
-  issue.card = card;
-  touch(s, now);
-  return true;
-}
-function issueInPrompt(prompt, here2, config) {
-  if (!prompt) return void 0;
-  const found = [];
-  for (const m of prompt.matchAll(/github\.com\/([\w.-]+)\/([\w.-]+)\/issues\/(\d+)/g)) found.push({ owner: m[1], repo: m[2], number: Number(m[3]) });
-  for (const m of prompt.matchAll(/(?<![\w/])([\w.-]+)\/([\w.-]+)#(\d+)\b/g)) found.push({ owner: m[1], repo: m[2], number: Number(m[3]) });
-  if (here2) for (const m of prompt.matchAll(/(?<![\w/#])#(\d+)\b/g)) found.push({ ...here2, number: Number(m[1]) });
-  const first = found.find((r) => tracksRepo(config, r.owner, r.repo));
-  return first ? formatRef(first) : void 0;
 }
 
 // src/commands.ts
@@ -8748,172 +9099,6 @@ async function syncIfDue(config, now = /* @__PURE__ */ new Date()) {
 // src/cli.ts
 import { readFileSync as readFileSync7 } from "node:fs";
 
-// src/classify.ts
-var DEFAULT_RUN_PATTERNS = [
-  String.raw`\b(npm|pnpm|yarn|bun)\s+(run\s+)?(test|start|dev|build|serve)\b`,
-  String.raw`\bnpx\s+\S+`,
-  String.raw`\bnode\s+\S+`,
-  String.raw`\bdeno\s+(run|test|task)\b`,
-  String.raw`\bdotnet\s+(test|run|build|watch)\b`,
-  String.raw`\bcargo\s+(test|run|build|bench)\b`,
-  String.raw`\bgo\s+(test|run|build)\b`,
-  String.raw`\b(pytest|tox|nox)\b`,
-  String.raw`\bpython[\d.]*(\.exe)?\s+(-m\s+)?\S+`,
-  String.raw`\b(make|cmake|ninja|gradle|gradlew|mvn)\b`,
-  String.raw`\bpio\s+(run|test)\b`,
-  String.raw`\b(curl|wget|grpcurl|httpie|http)\s`,
-  String.raw`\bdocker(-compose)?\s+(run|compose|start|exec)\b`,
-  String.raw`\.(exe|sh|ps1|bat|cmd)\b`
-];
-var DEFAULT_REVIEW_PATTERNS = [String.raw`\bgh\s+pr\s+create\b`];
-var REDIRECT_PATTERN = String.raw`(^|[^\d&>])>>?\s*(?!&|/dev/null\b|\$null\b|nul\b)["']?[\w.~/\\-]`;
-var DEFAULT_COMMIT_PATTERNS = [
-  String.raw`\bgit\s+(-C\s+\S+\s+)?commit\b`,
-  String.raw`\b(sed|perl)\s+(-\w+\s+)*-i`,
-  String.raw`\|\s*tee\b`,
-  String.raw`\b(Set-Content|Add-Content|Out-File)\b`
-];
-var DEFAULT_SWITCH_PATTERNS = [String.raw`\bgit\s+(-C\s+\S+\s+)?(checkout|switch)\b`, String.raw`\bgh\s+issue\s+develop\b`];
-var SELF = /ai-session-flow\.mjs|\bai-session-flow\s+(init|start|bind|focus|stage|attention|abandon|status|flush|hook|hook-flush|help|version)\b/;
-var EDIT_TOOLS = /* @__PURE__ */ new Set(["Edit", "Write", "MultiEdit", "NotebookEdit"]);
-var SHELL_TOOLS = /* @__PURE__ */ new Set(["Bash", "PowerShell"]);
-function compilePatterns(extra = {}) {
-  const compile = (list) => list.map((p) => new RegExp(p, "i"));
-  return {
-    run: compile([...DEFAULT_RUN_PATTERNS, ...extra.run ?? []]),
-    review: compile([...DEFAULT_REVIEW_PATTERNS, ...extra.review ?? []]),
-    commit: compile(DEFAULT_COMMIT_PATTERNS),
-    redirect: new RegExp(REDIRECT_PATTERN, "i"),
-    switch: compile(DEFAULT_SWITCH_PATTERNS)
-  };
-}
-function leadingCd(command) {
-  const m = /^\s*(?:cd|Set-Location|pushd)\s+("([^"]+)"|'([^']+)'|(\S+))\s*(?:&&|;)/i.exec(command);
-  const dir = m?.[2] ?? m?.[3] ?? m?.[4];
-  if (!dir) return void 0;
-  return process.platform === "win32" ? dir.replace(/^\/([a-zA-Z])(\/|$)/, (_, d) => `${d.toUpperCase()}:/`) : dir;
-}
-var LAUNCHER = /(?:\b(?:ba|z|da|k)?sh(?:\.exe)?\s+(?:-\w+\s+)*-c|\bcmd(?:\.exe)?\s+\/[ck]|\b(?:pwsh|powershell)(?:\.exe)?\s+(?:-\w+\s+)*-(?:c|command)|\bssh\s+(?:-\S+\s+)*\S+)\s*$/i;
-var HEREDOC = /(?<![<\w\d)])<<(?!<)-?\s*(?:\\|(['"]))?([A-Za-z_][\w.-]*)\1?/g;
-function maskQuoted(command, shell = "posix") {
-  const esc = shell === "powershell" ? "`" : "\\";
-  const lines = command.split(/\r?\n/);
-  const out = [];
-  let line = "";
-  let i = 0;
-  let row = 0;
-  let text = lines[0] ?? "";
-  const ends = [];
-  let hereString;
-  const nextLine = () => {
-    out.push(line);
-    line = "";
-    row += 1;
-    if (row >= lines.length) return false;
-    while (ends.length && row < lines.length) {
-      const end = ends[0];
-      const l = end.tabs ? lines[row].replace(/^\t+/, "") : lines[row];
-      if (l.trim() === end.word) ends.shift();
-      row += 1;
-    }
-    if (hereString) {
-      while (row < lines.length && !lines[row].startsWith(hereString)) row += 1;
-      line += lines[row]?.slice(0, 2) ?? "";
-      text = lines[row]?.slice(2) ?? "";
-      hereString = void 0;
-      i = 0;
-      return row < lines.length;
-    }
-    if (row >= lines.length) return false;
-    text = lines[row];
-    i = 0;
-    return true;
-  };
-  for (; ; ) {
-    if (i >= text.length) {
-      if (!nextLine()) break;
-      continue;
-    }
-    const c = text[i];
-    if (c === esc) {
-      line += text.slice(i, i + 2);
-      i += 2;
-      continue;
-    }
-    if (c === "#" && (i === 0 || /\s/.test(text[i - 1]))) {
-      i = text.length;
-      continue;
-    }
-    if (c === "@" && (text[i + 1] === "'" || text[i + 1] === '"') && text.slice(i + 2).trim() === "") {
-      line += `@${text[i + 1]}`;
-      hereString = `${text[i + 1]}@`;
-      i = text.length;
-      continue;
-    }
-    if (c === "'" || c === '"') {
-      let content = "";
-      let j = i + 1;
-      let closed = false;
-      for (; ; ) {
-        if (j >= text.length) {
-          if (row + 1 >= lines.length) break;
-          row += 1;
-          text = lines[row];
-          content += "\n";
-          j = 0;
-          continue;
-        }
-        const d = text[j];
-        if (c === '"' && d === esc && j + 1 < text.length) {
-          content += text.slice(j, j + 2);
-          j += 2;
-          continue;
-        }
-        if (d === c) {
-          closed = true;
-          break;
-        }
-        content += d;
-        j += 1;
-      }
-      const inner = LAUNCHER.test(line) ? maskQuoted(content, /cmd|pwsh|powershell/i.test(line.slice(-40)) ? "powershell" : "posix") : "Q";
-      line += `${c}${inner}${closed ? c : ""}`;
-      i = j + 1;
-      continue;
-    }
-    if (c === "<") {
-      HEREDOC.lastIndex = i;
-      const m = HEREDOC.exec(text);
-      if (m && m.index === i && !/\$\(\([^)]*$/.test(line)) {
-        ends.push({ word: m[2], tabs: text.slice(i + 2, i + 3) === "-" });
-        line += m[0].replace(/['"\\]/g, "");
-        i += m[0].length;
-        continue;
-      }
-    }
-    line += c;
-    i += 1;
-  }
-  return out.join("\n");
-}
-function classifyTool(toolName, input, patterns) {
-  if (!input) return [];
-  if (EDIT_TOOLS.has(toolName)) {
-    const path = input.file_path ?? input.notebook_path;
-    return typeof path === "string" ? [{ kind: "edit", path }] : [];
-  }
-  if (!SHELL_TOOLS.has(toolName)) return [];
-  const command = input.command;
-  if (typeof command !== "string" || SELF.test(command)) return [];
-  const cwd = leadingCd(command);
-  const effects = [];
-  if (patterns.switch.some((r) => r.test(command))) effects.push({ kind: "switch", cwd });
-  if (patterns.commit.some((r) => r.test(command)) || patterns.redirect.test(maskQuoted(command, toolName === "PowerShell" ? "powershell" : "posix"))) effects.push({ kind: "edit", path: cwd ?? "" });
-  if (patterns.run.some((r) => r.test(command))) effects.push({ kind: "run", command, cwd });
-  if (patterns.review.some((r) => r.test(command))) effects.push({ kind: "review", command, cwd });
-  return effects;
-}
-
 // src/hooks.ts
 import { readFileSync as readFileSync6 } from "node:fs";
 var AGENT = "claude-code";
@@ -8988,7 +9173,9 @@ function applyEvent(s, config, input, now) {
       const shellCwd = input.cwd ?? s.cwd;
       for (const effect of classifyTool(input.tool_name ?? "", input.tool_input, compilePatterns(config.classify))) {
         const where = effect.kind === "edit" ? effect.path || shellCwd : effect.cwd ?? shellCwd;
-        applyEffect(s, config, effect, gitInfo(where), now);
+        const git = gitInfo(where);
+        const key = applyEffect(s, config, effect, git, now);
+        if (effect.kind === "review") queueLink(s, config, key, effect.command, toolStdout(input.tool_response), git, now, input.tool_name === "PowerShell" ? "powershell" : "posix");
       }
       return;
     }

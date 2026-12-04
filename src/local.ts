@@ -6,6 +6,7 @@ import type { Config } from "./config.js";
 import type { ToolEffect } from "./classify.js";
 import type { GitInfo } from "./git.js";
 import { formatRef, issueFromBranch } from "./issue-ref.js";
+import { createsPullRequest, linkKey, pullRequestUrl, type LinkRequest } from "./link.js";
 import { endStage, enterStage, stageOrder, type Attention, type ProgressStage } from "./stages.js";
 import type { IssueState, SessionState } from "./state.js";
 
@@ -125,6 +126,50 @@ export function applyEffect(s: SessionState, config: Config, effect: ToolEffect,
   // the shown stage advanced: the card tells it at the end of the turn
   if (from !== issue.max && !issue.bind) queueCard(s, key, { events: [`${config.stages[from]} → ${config.stages[issue.max]}`] }, now);
   return key;
+}
+
+/**
+ * After `gh pr create` (only the built-in pattern, D3), queues the pull request to be linked to
+ * the issue the review effect went to (D2). No network: the flusher finds the pull request.
+ * Each `gh pr create` adds an entry; the same pull request (linkKey) is queued once, the newest wins.
+ */
+export function queueLink(
+  s: SessionState,
+  config: Config,
+  key: string | undefined,
+  command: string,
+  stdout: string | undefined,
+  git: GitInfo | undefined,
+  now: Date,
+  shell: "posix" | "powershell" = "posix",
+): boolean {
+  const issue = key ? s.issues[key] : undefined;
+  if (config.link.pullRequest === "off" || !usable(issue) || !createsPullRequest(command, shell)) return false;
+  const request: LinkRequest = {
+    url: pullRequestUrl(stdout),
+    repo: git?.owner && git.repo ? `${git.owner}/${git.repo}` : undefined,
+    branch: git?.branch,
+    at: now.toISOString(),
+  };
+  const same = linkKey(request);
+  issue.linkPrs = [...(issue.linkPrs ?? []).filter((r) => linkKey(r) !== same), request];
+  touch(s, now);
+  return true;
+}
+
+/**
+ * Takes the given link requests out of the session (same pull request and same time) and returns
+ * those still there: whoever removes a request links it, so concurrent flushes never link twice
+ * and each request gets one attempt (D4). A request queued meanwhile stays.
+ */
+export function claimLinks(s: SessionState, key: string, requests: readonly LinkRequest[]): LinkRequest[] {
+  const issue = s.issues[key];
+  if (!issue?.linkPrs?.length) return [];
+  const wanted = new Set(requests.map((r) => `${linkKey(r)}|${r.at}`));
+  const claimed = issue.linkPrs.filter((r) => wanted.has(`${linkKey(r)}|${r.at}`));
+  const rest = issue.linkPrs.filter((r) => !wanted.has(`${linkKey(r)}|${r.at}`));
+  issue.linkPrs = rest.length ? rest : undefined;
+  return claimed;
 }
 
 /** Queues a card update for the flusher. Returns false if the session cannot write to the issue. */

@@ -2,6 +2,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { parse } from "yaml";
+import { LINK_MODES, type LinkMode } from "./link.js";
 import { ALL_STAGES, ATTENTION, type Attention, type Stage } from "./stages.js";
 
 export const CONFIG_FILE = ".ai-session-flow.yml";
@@ -32,6 +33,8 @@ export interface Config {
   attentionDebounceSeconds: number;
   /** Extra regular expressions for command classification (spec §10). */
   classify: { run: string[]; review: string[] };
+  /** After `gh pr create`, add `Refs|Closes owner/repo#N` to a pull request body that does not mention the issue. */
+  link: { pullRequest: LinkMode };
 }
 
 const DEFAULT_STAGE_NAMES: Record<Stage, string> = {
@@ -114,6 +117,12 @@ export function parseConfig(text: string, path: string): Config {
     throw new ConfigError(`${path}: validation.release.repo and validation.release.tag are required for release-after-merge.`);
   }
 
+  // YAML 1.1 habits: `off` may arrive as false
+  const pullRequest = raw.link?.pull_request === false ? "off" : (raw.link?.pull_request ?? "off");
+  if (!(LINK_MODES as readonly unknown[]).includes(pullRequest)) {
+    throw new ConfigError(`${path}: link.pull_request must be "off", "refs" or "closes".`);
+  }
+
   return {
     path,
     project: { owner, number },
@@ -140,5 +149,6 @@ export function parseConfig(text: string, path: string): Config {
       run: Array.isArray(raw.classify?.run) ? raw.classify.run.map(String) : [],
       review: Array.isArray(raw.classify?.review) ? raw.classify.review.map(String) : [],
     },
+    link: { pullRequest },
   };
 }

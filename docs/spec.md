@@ -142,6 +142,7 @@ A session lives on one machine. Its conversation and any work not pushed stay th
 
 Some changes happen with no session open, mainly the merge of the pull request.
 
+- **How sync finds an issue's pull requests.** From the issue's timeline (pull requests that mention it or are linked to it) and from the pull requests of its repository whose branch is named after it (`branch_pattern`). A pull request with neither is invisible to sync. With `link.pull_request: refs | closes` (off by default), the Claude Code plugin closes that gap: after `gh pr create` in a session bound to an issue, the background flush finds the pull request (from the URL the command printed, else the newest open one of the branch whose head is in the repository the command ran in, never a fork's) and, when its body does not mention the issue, appends `Refs owner/repo#N` / `Closes owner/repo#N`; the mention creates the cross-reference sync reads. One attempt per `gh pr create`; nothing is told to the model.
 - **Required — CLI sync.** `ai-session-flow sync` checks every bound issue on the Project: ready to validate (§5.1) → stage validation (and the mapped column), attention ⚪; stale heartbeats → ⚪. It runs automatically when any session starts.
 - **Optional — scheduled workflow.** A reusable GitHub Actions workflow runs the same sync on a schedule (e.g. every 30 min), so the board is current even when no session is open. It is installed in **one** repository, not in every repo, and needs a token that can write the Project (fine-grained PAT or GitHub App), since the default Actions token cannot write organization Projects.
 
@@ -172,6 +173,7 @@ GitHub Project fields + issue comments
 - Validation branch, ready-to-validate condition (`merged` or `release-after-merge` with repo and tag pattern) and branch-to-issue pattern.
 - Stale threshold, attention debounce, scheduled sync interval.
 - Command classification patterns.
+- Linking pull requests to the bound issue (`link.pull_request`: off, refs, closes; §9).
 
 ## 12. Open questions
 

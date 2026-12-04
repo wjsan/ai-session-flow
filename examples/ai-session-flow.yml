@@ -53,3 +53,11 @@ attention_debounce_seconds: 30 # attention must stay the same this long before i
 # classify:
 #   run: ['\bmy-device-tool\b']      # runs something: experimentation / testing
 #   review: ['\bmy-pr-tool\s+open\b']
+
+# Link the pull request to the bound issue (Claude Code plugin). After `gh pr create` in a
+# session bound to an issue, a pull request body that does not mention the issue (#N,
+# owner/repo#N or its URL) gets one more line: `Refs owner/repo#N` or `Closes owner/repo#N`,
+# so `sync` sees the merge even when the branch has no issue number. Opt-in: leave it off if
+# your team already has its own rule for linking issues and pull requests.
+link:
+  pull_request: off    # off (default) | refs | closes (see the README before choosing closes)
