@@ -92,6 +92,8 @@ export function handleHook(input: HookInput, script: string, now = new Date()): 
 export function applyEvent(s: SessionState, config: Config, input: HookInput, now: Date): void {
   switch (input.hook_event_name) {
     case "SessionStart":
+      // a new, resumed or cleared session starts unpaused; a compaction keeps the pause
+      if (input.source !== "compact") s.paused = false;
       setAttention(s, "working", now);
       return;
     case "UserPromptSubmit":
@@ -103,6 +105,7 @@ export function applyEvent(s: SessionState, config: Config, input: HookInput, no
         return;
       }
       s.paused = false;
+      s.promptTurn = true;
       setAttention(s, "working", now);
       s.lastPrompt = oneLine(input.prompt) ?? s.lastPrompt;
       // the person names the issue: bind it while the session has none
@@ -121,16 +124,20 @@ export function applyEvent(s: SessionState, config: Config, input: HookInput, no
         setAttention(s, "waiting", now);
       } else if (input.notification_type === "idle_prompt") {
         // "nobody typed for a while" says nothing new about a paused session or one waiting for its own work (D4)
-        if (s.paused) setAttention(s, "paused", now);
-        else if (s.attention === "background") touch(s, now);
+        // a pending permission prompt (waiting) in a paused session stays: someone is needed now
+        if (s.paused) {
+          if (s.attention === "working") setAttention(s, "paused", now);
+          else touch(s, now);
+        } else if (s.attention === "background") touch(s, now);
         else setAttention(s, "waiting", now);
       }
       return;
     case "Stop": {
-      const value = attentionAtStop(s.paused, backgroundRunning(input.background_tasks, s.backgroundTurn));
+      const value = attentionAtStop(s.paused, backgroundRunning(input.background_tasks, s.backgroundTurn, s.promptTurn));
       // back to paused after a task re-invoked the agent: written at once, like the pause itself
       setAttention(s, value, now, value === "paused");
       s.backgroundTurn = false;
+      s.promptTurn = false;
       // an explicit bind written in the reply (no tool call, nothing to approve)
       for (const key of parseBindMarkers(input.last_assistant_message)) requestBind(s, key, { force: false, comment: true }, now);
       queueTurnCards(s, input, now);
@@ -140,11 +147,13 @@ export function applyEvent(s: SessionState, config: Config, input: HookInput, no
       // the turn ended with an API error: the person has to retry (D3)
       setAttention(s, "waiting", now);
       s.backgroundTurn = false;
+      s.promptTurn = false;
       queueTurnCards(s, input, now);
       return;
     case "SessionEnd":
       s.paused = false;
       s.backgroundTurn = false;
+      s.promptTurn = false;
       setAttention(s, "stopped", now, true);
       return;
     case "PostToolUse": {

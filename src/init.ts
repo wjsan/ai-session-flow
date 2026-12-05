@@ -49,20 +49,43 @@ export function mergeOptions(existing: SelectOption[], wanted: { name: string; c
 }
 
 /**
- * Creates the missing session fields, adds the options an existing session field lacks
- * (e.g. attention values added in a later version), and checks the board map. Nothing
- * existing is renamed or deleted: other problems are reported for a person to fix.
+ * What init does with an existing single-select field: report it ok, add the missing options
+ * (only when `addMissing`, i.e. the attention field), or report them as an error. Pure.
+ */
+export function planSelectField(
+  name: string,
+  existing: SelectOption[],
+  wanted: { name: string; color: string }[],
+  addMissing: boolean,
+  dryRun: boolean,
+): { report: string; update?: OptionInput[] } {
+  const merged = mergeOptions(existing, wanted);
+  if (!merged.added.length) return { report: `ok field "${name}"` };
+  if (!addMissing) return { report: `ERROR field "${name}" is missing options: ${merged.added.join(", ")}` };
+  return {
+    report: `${dryRun ? "would add" : "added"} options to field "${name}": ${merged.added.join(", ")} (existing options kept)`,
+    update: merged.options,
+  };
+}
+
+/**
+ * Creates the missing session fields, adds the options the attention field lacks (values added
+ * in a later version), and checks the board map. Nothing existing is renamed or deleted: other
+ * problems (e.g. stage names that do not match the board) are reported for a person to fix.
  */
 export async function init(config: Config, dryRun = false): Promise<string[]> {
   const report: string[] = [];
   const project = await getProject(config.project.owner, config.project.number);
   report.push(`Project: ${project.title}`);
 
-  const selects: { name: string; options: { name: string; color: string }[] }[] = [
-    { name: config.fields.stage, options: ALL_STAGES.map((s) => ({ name: config.stages[s], color: STAGE_COLORS[s] })) },
-    { name: config.fields.attention, options: ATTENTION.map((a) => ({ name: config.attention[a], color: ATTENTION_COLORS[a] })) },
+  // Only the attention field gets missing options added (values added in a later version). On the
+  // stage field a missing option almost always means the config's names do not match the board,
+  // and adding them would create duplicate columns: that stays a report for a person to fix.
+  const selects: { name: string; options: { name: string; color: string }[]; addMissing: boolean }[] = [
+    { name: config.fields.stage, options: ALL_STAGES.map((s) => ({ name: config.stages[s], color: STAGE_COLORS[s] })), addMissing: false },
+    { name: config.fields.attention, options: ATTENTION.map((a) => ({ name: config.attention[a], color: ATTENTION_COLORS[a] })), addMissing: true },
   ];
-  for (const { name, options } of selects) {
+  for (const { name, options, addMissing } of selects) {
     const field = project.fields.get(name);
     if (!field) {
       if (!dryRun) await createSingleSelectField(project, name, options);
@@ -70,12 +93,9 @@ export async function init(config: Config, dryRun = false): Promise<string[]> {
     } else if (field.dataType !== "SINGLE_SELECT") {
       report.push(`ERROR field "${name}" exists but is ${field.dataType}, not single select`);
     } else {
-      const merged = mergeOptions(field.options ?? [], options);
-      if (!merged.added.length) report.push(`ok field "${name}"`);
-      else {
-        if (!dryRun) await updateSingleSelectOptions(field, merged.options);
-        report.push(`${dryRun ? "would add" : "added"} options to field "${name}": ${merged.added.join(", ")} (existing options kept)`);
-      }
+      const plan = planSelectField(name, field.options ?? [], options, addMissing, dryRun);
+      if (plan.update && !dryRun) await updateSingleSelectOptions(field, plan.update);
+      report.push(plan.report);
     }
   }
 

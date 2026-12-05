@@ -354,11 +354,20 @@ export async function flushOnce(id: string, now = () => new Date()): Promise<Flu
     // a missing attention option is told once per session, not at every flush (D9)
     const fallback = [...outcomes.values()].find((o) => o.plan.attentionFallback && !o.plan.lost)?.plan.attentionFallback;
     if (fallback) noticeFallbackOnce(s, config, snapshot.attention, fallback);
-    if (!retryAt) s.attentionImmediate = false;
+    settleImmediate(s, snapshot.version, retryAt);
     s.flushedVersion = Math.max(s.flushedVersion, snapshot.version);
     return s;
   });
   return { lost, retryAt };
+}
+
+/**
+ * After a flush: the "write attention at once" flag is done with, unless the flush waits for the
+ * debounce, or the session changed after the snapshot (a newer immediate value, e.g. paused,
+ * landed meanwhile and keeps its flag for the next pass).
+ */
+export function settleImmediate(s: SessionState, snapshotVersion: number, retryAt: number | undefined): void {
+  if (!retryAt && s.version === snapshotVersion) s.attentionImmediate = false;
 }
 
 const MIN_INTERVAL_MS = 3000;

@@ -63,6 +63,11 @@ export interface SessionState {
    * `background_tasks` list (older Claude Code); cleared at every prompt and end of turn.
    */
   backgroundTurn?: boolean;
+  /**
+   * The current turn started from a person's prompt (set at UserPromptSubmit, cleared at every end
+   * of turn). A turn without it was started by a finished background task or a wake-up.
+   */
+  promptTurn?: boolean;
   /** The "missing attention option" notice was already given to this session (once per session). */
   attentionFallbackNoticed?: boolean;
   /** Process id of the agent itself (found among the hook's ancestors), for liveness checks on this machine. */
@@ -196,14 +201,20 @@ export function listSessions(): SessionState[] {
  * must always pass the id.
  */
 export function resolveSession(explicit?: string, env: NodeJS.ProcessEnv = process.env): SessionState {
-  let id = explicit ?? (env.AI_SESSION_FLOW_SESSION || env.CLAUDE_CODE_SESSION_ID || undefined);
+  let id = explicit ?? (env.AI_SESSION_FLOW_SESSION || undefined);
+  const fromClaude = !id && !!env.CLAUDE_CODE_SESSION_ID;
+  if (fromClaude) id = env.CLAUDE_CODE_SESSION_ID;
   if (!id) {
     id = readCurrent();
     if (id) console.error(`note: no --session given; using the last session used on this machine (${id}).`);
   }
   if (!id) throw new Error("No session. Run `ai-session-flow start` first, or pass --session <id>.");
   const session = loadSession(id);
-  if (!session) throw new Error(`Session ${id} not found on this machine.`);
+  if (!session) {
+    // the variable is inherited by every process the agent starts, so it may name another session
+    if (fromClaude) throw new Error(`Session ${id} (from CLAUDE_CODE_SESSION_ID) not found on this machine. Pass --session <id> to choose the session.`);
+    throw new Error(`Session ${id} not found on this machine.`);
+  }
   return session;
 }
 

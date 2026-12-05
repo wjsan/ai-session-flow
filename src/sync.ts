@@ -25,7 +25,7 @@ import {
   type ReleaseInfo,
 } from "./project.js";
 import { publishCard } from "./card.js";
-import { listSessions, sessionKey, stateDir, updateSession } from "./state.js";
+import { listSessions, sessionKey, stateDir, updateSession, type SessionState } from "./state.js";
 
 export interface Readiness {
   ready: boolean;
@@ -83,6 +83,53 @@ export function attentionVerdict(
   return undefined;
 }
 
+/**
+ * The attention sync judges for an issue. When the holder session is on this machine its own
+ * value counts, not the board's: the board may show a fallback option (a Project without the
+ * newer options shows background as working), and a paused session stays paused while a task
+ * re-invoked it. Without a local session, the board's value. Pure.
+ */
+export function judgedAttention(
+  config: Config,
+  boardName: string | undefined,
+  session?: Pick<SessionState, "attention" | "paused">,
+): Attention | undefined {
+  // an ended session whose last flush did not land: the board's value is what needs fixing
+  if (!session || session.attention === "stopped") return attentionFromName(config, boardName);
+  if (session.paused) return "paused";
+  return session.attention;
+}
+
+/**
+ * Writes sync's verdict to the local session (D11), unless the session changed since sync read it
+ * (`judged`, the copy sync judged) or has changes its flusher has not sent yet: then the session is
+ * newer than the verdict and is left alone (returns false). An agent process that is gone cannot
+ * change it any more. Version and attentionChangedAt move as with any change; sync writes the
+ * board itself, so the new version counts as flushed. Mutates `s` only.
+ */
+export function applyVerdictLocally(
+  s: SessionState,
+  judged: Pick<SessionState, "version" | "attention" | "paused">,
+  to: "idle" | "stopped",
+  agent: ProcessState,
+  now: Date,
+): boolean {
+  if (agent !== "gone") {
+    const unchanged = s.version === judged.version && s.attention === judged.attention && !!s.paused === !!judged.paused;
+    // an ended session (stopped) has no flusher left to send what is pending: sync does it
+    if (!unchanged || (s.version !== s.flushedVersion && s.attention !== "stopped")) return false;
+  }
+  if (s.attention !== to) {
+    s.attention = to;
+    s.attentionChangedAt = now.toISOString();
+  }
+  if (to === "stopped") s.paused = false;
+  const wasFlushed = s.version === s.flushedVersion;
+  s.version += 1;
+  if (wasFlushed) s.flushedVersion = s.version;
+  return true;
+}
+
 export interface SyncReport {
   toValidation: { issue: string; reason: string }[];
   waiting: { issue: string; reason: string }[];
@@ -112,6 +159,8 @@ export async function sync(config: Config, opts: { now?: Date; processes?: Proce
   // local sessions whose agent process is known: alive or gone
   const local = new Map(listSessions().map((s) => [sessionKey(s), s]));
   const processes = opts.processes ?? ([...local.values()].some((s) => s.agentPid) ? listProcesses() : []);
+  // session id → the value written to it, or false when it was newer than the verdict
+  const localVerdicts = new Map<string, "idle" | "stopped" | false>();
 
   for (const item of items) {
     const key = formatRef(item);
@@ -142,8 +191,24 @@ export async function sync(config: Config, opts: { now?: Date; processes?: Proce
       const session = holder ? local.get(holder) : undefined;
       const agent: ProcessState =
         session?.agentPid && processes.length ? (agentAlive(processes, session.agentPid) ? "alive" : "gone") : "unknown";
-      const verdict = attentionVerdict(config, attentionFromName(config, attention), v[f.heartbeat], now, agent);
+      // the local session's own value and last activity when it is on this machine (never the fallback board name)
+      const judged = judgedAttention(config, attention, session);
+      const heartbeat = session && !(Date.parse(session.lastActivity) <= Date.parse(v[f.heartbeat] ?? "")) ? session.lastActivity : v[f.heartbeat];
+      const verdict = attentionVerdict(config, judged, heartbeat, now, agent);
       if (verdict) {
+        if (session) {
+          // the local session follows (D11), once for all its issues; a session that moved on
+          // meanwhile is newer than the verdict, and its issues are left to its flusher
+          if (!localVerdicts.has(session.id)) {
+            let ok = false;
+            updateSession(session.id, (s) => {
+              if (s) ok = applyVerdictLocally(s, session, verdict.to, agent, now);
+              return s;
+            });
+            localVerdicts.set(session.id, ok ? verdict.to : false);
+          }
+          if (localVerdicts.get(session.id) !== verdict.to) continue;
+        }
         const option = attentionOption(config, verdict.to, attentionOptions);
         if (option.fallback && !fallbackNoted) {
           report.notes.push(`field "${f.attention}" has no option "${config.attention[verdict.to]}": wrote "${option.name}" instead. Run \`ai-session-flow init\` to add the missing options.`);
@@ -151,13 +216,6 @@ export async function sync(config: Config, opts: { now?: Date; processes?: Proce
         }
         if (option.name !== attention) writes.push({ itemId: item.itemId, field: f.attention, option: option.name });
         report[verdict.to].push({ issue: key, reason: verdict.reason });
-        if (session) {
-          // the local session follows (D11): the next hook event's "working" is then a real change
-          updateSession(session.id, (s) => {
-            if (s) s.attention = verdict.to;
-            return s;
-          });
-        }
       }
     }
   }

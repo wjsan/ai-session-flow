@@ -4,14 +4,14 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { attentionOption, backgroundRunning, isPauseCommand, noticeFallbackOnce, startsBackground, taskFinished } from "../src/attention.js";
-import { parseConfig } from "../src/config.js";
-import { holderGone, planIssue } from "../src/flush.js";
+import { ConfigError, parseConfig } from "../src/config.js";
+import { holderGone, planIssue, settleImmediate } from "../src/flush.js";
 import { applyEvent, handleHook, type HookInput } from "../src/hooks.js";
-import { mergeOptions } from "../src/init.js";
+import { mergeOptions, planSelectField } from "../src/init.js";
 import { setExplicitAttention } from "../src/local.js";
 import { ATTENTION, SETTABLE_ATTENTION } from "../src/stages.js";
 import { newSession, resolveSession, saveSession, sessionKey, type SessionState } from "../src/state.js";
-import { attentionVerdict } from "../src/sync.js";
+import { applyVerdictLocally, attentionVerdict, judgedAttention } from "../src/sync.js";
 
 // No hook reads git here: the session's cwd is not a repository.
 process.env.AI_SESSION_FLOW_HOME = mkdtempSync(join(tmpdir(), "asf-att-"));
@@ -69,7 +69,7 @@ test("Stop: background while a task runs, waiting otherwise (D1)", () => {
   // the field is there and every task finished: the person is needed, whatever the mark says
   assert.equal(ev(ev(session(), "PostToolUse", bgBash), "Stop", { background_tasks: [{ status: "completed" }] }).attention, "waiting");
   assert.equal(ev(ev(session(), "PostToolUse", bgBash), "Stop", { background_tasks: [] }).attention, "waiting");
-  // a task started in an earlier turn still running: background, even with no mark this turn
+  // re-invoked turn (no prompt since the last Stop), a task still running: background, even with no mark
   assert.equal(ev(ev(session(), "PostToolUse", { tool_name: "Read" }), "Stop", { background_tasks: running }).attention, "background");
   assert.equal(ev(ev(session(), "PostToolUse", { tool_name: "Read" }), "Stop").attention, "waiting");
 });
@@ -152,7 +152,7 @@ test("paused is cleared by a prompt or an explicit attention command, not by the
 
 test("the pause prompt sets paused from any attention, and SessionEnd clears the flag", () => {
   const s = ev(ev(session(), "PostToolUse", bgBash), "Stop", { background_tasks: [{ status: "running" }] });
-  ev(s, "UserPromptSubmit", { prompt: "/pause" });
+  ev(s, "UserPromptSubmit", { prompt: "/ai-session-flow:pause" });
   assert.equal(s.attention, "paused");
   assert.equal(s.attentionImmediate, true);
   ev(s, "SessionEnd");
@@ -163,10 +163,10 @@ test("the pause prompt sets paused from any attention, and SessionEnd clears the
 test("isPauseCommand: raw, namespaced and expanded forms only", () => {
   assert.equal(isPauseCommand("/ai-session-flow:pause"), true);
   assert.equal(isPauseCommand("  /ai-session-flow:pause  "), true);
-  assert.equal(isPauseCommand("/pause"), true);
+  assert.equal(isPauseCommand("/pause"), false); // may be another plugin's command
   assert.equal(isPauseCommand("<command-message>ai-session-flow:pause</command-message>\n<command-name>/ai-session-flow:pause</command-name>"), true);
   assert.equal(isPauseCommand("x\n<!-- ai-session-flow:pause -->\nReply only: paused."), true);
-  assert.equal(isPauseCommand("/pause the build please"), false); // /pause with words is not clearly ours
+  assert.equal(isPauseCommand("/ai-session-flow:pause now"), false); // the command alone, nothing else
   assert.equal(isPauseCommand("please pause the session"), false);
   assert.equal(isPauseCommand("/ai-session-flow:pauser"), false);
   assert.equal(isPauseCommand(undefined), false);
@@ -298,4 +298,183 @@ test("init mergeOptions adds only the missing options, keeping every existing on
   // nothing to add: the same list back, nothing added
   const again = mergeOptions(options.map((o, i) => ({ ...o, id: o.id ?? `n${i}` })), wanted);
   assert.deepEqual(again.added, []);
+});
+
+// ---- review fixes ----
+
+const devServer = [{ id: "d1", type: "shell", status: "running", command: "npm run dev" }];
+
+test("Stop: a long-lived task started earlier does not hide a reply to the person's prompt", () => {
+  // dev server started in an earlier turn
+  const s = ev(session(), "UserPromptSubmit", { prompt: "start the dev server" });
+  ev(ev(s, "PostToolUse", bgBash), "Stop", { background_tasks: devServer });
+  assert.equal(s.attention, "background");
+  // the person asks something, the agent replies with a question and starts nothing: waiting
+  ev(s, "UserPromptSubmit", { prompt: "what should the button say?" });
+  ev(ev(s, "PostToolUse", { tool_name: "Read" }), "Stop", { background_tasks: devServer });
+  assert.equal(s.attention, "waiting");
+  assert.equal(s.promptTurn, false); // cleared at Stop
+  // the agent re-invoked by a task or a wake-up (no prompt since the last Stop), a task still running
+  ev(ev(s, "PostToolUse", { tool_name: "Read" }), "Stop", { background_tasks: devServer });
+  assert.equal(s.attention, "background");
+  // a new background task in a turn started by a prompt
+  ev(s, "UserPromptSubmit", { prompt: "run the e2e suite" });
+  ev(ev(s, "PostToolUse", bgAgent), "Stop", { background_tasks: [...devServer, { id: "a1", type: "subagent", status: "running" }] });
+  assert.equal(s.attention, "background");
+  // StopFailure also ends the prompt's turn
+  ev(s, "UserPromptSubmit", { prompt: "again" });
+  ev(s, "StopFailure", { error: "server_error" });
+  assert.equal(s.promptTurn, false);
+});
+
+test("backgroundRunning: the rule with and without the list", () => {
+  const running = [{ status: "running" }];
+  assert.equal(backgroundRunning(running, false, true), false); // prompt turn, nothing started
+  assert.equal(backgroundRunning(running, true, true), true); // prompt turn, started one
+  assert.equal(backgroundRunning(running, false, false), true); // re-invoked turn
+  assert.equal(backgroundRunning([{ status: "completed" }], true, false), false);
+  assert.equal(backgroundRunning(undefined, false, false), false); // no list: mark only
+  assert.equal(backgroundRunning(undefined, true, true), true);
+});
+
+test("isPauseCommand: anchored, a pasted text quoting the command or the marker is a normal prompt", () => {
+  const diff = [
+    "Review this diff please:",
+    "diff --git a/plugins/claude-code/commands/pause.md b/plugins/claude-code/commands/pause.md",
+    "+<!-- ai-session-flow:pause -->",
+    "+The session is paused on the board. Reply only: paused.",
+  ].join("\n");
+  assert.equal(isPauseCommand(diff), false); // the marker is not alone on its line
+  const transcript = "Here is what happened:\n> /ai-session-flow:pause\n<command-name>/ai-session-flow:pause</command-name>\nwhy?";
+  assert.equal(isPauseCommand(transcript), false); // the tag is not at the start
+  const long = "Context:\n" + "x".repeat(1200) + "\n<!-- ai-session-flow:pause -->\n";
+  assert.equal(isPauseCommand(long), false); // the marker alone on its line, but far longer than the command
+  // the real expanded command, with Claude Code's framing
+  const expanded = "Base directory for this command: C:/x/plugins/claude-code\n\npaused\n\n<!-- ai-session-flow:pause -->\nThe session is paused on the board. Reply only: paused.";
+  assert.equal(isPauseCommand(expanded), true);
+  assert.equal(isPauseCommand("<command-name>/ai-session-flow:pause</command-name>"), true);
+  assert.equal(isPauseCommand("/ai-session-flow:pause\nand also fix the bug"), false);
+});
+
+test("handleHook does not block a pasted diff that contains the pause marker", () => {
+  const cfg = join(cwd, ".ai-session-flow.yml");
+  writeFileSync(cfg, "project: { owner: acme, number: 1 }\n");
+  const base = { session_id: "hook-paste", cwd };
+  handleHook({ ...base, hook_event_name: "SessionStart" }, "/x/cli.mjs");
+  const out = handleHook({ ...base, hook_event_name: "UserPromptSubmit", prompt: "look at this:\n+<!-- ai-session-flow:pause -->\n" + "y".repeat(50) }, "/x/cli.mjs");
+  assert.ok(!out.stdout?.includes("block"));
+});
+
+test("idle_prompt while paused: back to paused only from working, a pending permission prompt stays", () => {
+  const s = session();
+  setExplicitAttention(s, "paused", T0);
+  ev(s, "Notification", { notification_type: "permission_prompt" });
+  assert.equal(s.attention, "waiting");
+  ev(s, "Notification", { notification_type: "idle_prompt" });
+  assert.equal(s.attention, "waiting"); // someone is still needed (D4)
+  assert.equal(s.paused, true);
+  // a task re-invoked the agent and its turn never ended (no Stop): working → paused
+  ev(s, "PostToolUse", { tool_name: "Read" });
+  ev(s, "Notification", { notification_type: "idle_prompt" });
+  assert.equal(s.attention, "paused");
+});
+
+test("SessionStart clears the pause on startup, resume and clear, keeps it on compact", () => {
+  for (const source of ["startup", "resume", "clear"]) {
+    const s = session();
+    setExplicitAttention(s, "paused", T0);
+    ev(s, "SessionStart", { source });
+    assert.equal(s.paused, false, source);
+  }
+  const c = session();
+  setExplicitAttention(c, "paused", T0);
+  ev(c, "SessionStart", { source: "compact" });
+  assert.equal(c.paused, true);
+  ev(c, "Stop");
+  assert.equal(c.attention, "paused");
+});
+
+test("sync judges a local session by its own attention, never the fallback board name", () => {
+  // un-migrated board: background shows as working, paused as waiting
+  const bg = { ...session(), attention: "background" as const };
+  assert.equal(judgedAttention(config, "🟢 Working", bg), "background");
+  assert.equal(attentionVerdict(config, judgedAttention(config, "🟢 Working", bg), minutesAgo(60), T0, "alive"), undefined);
+  const paused = { ...session(), attention: "working" as const, paused: true };
+  assert.equal(judgedAttention(config, "🟢 Working", paused), "paused"); // a task re-invoked it
+  assert.equal(attentionVerdict(config, "paused", minutesAgo(600), T0, "alive"), undefined);
+  // no local session: the board's value
+  assert.equal(judgedAttention(config, "🟢 Working"), "working");
+  // an ended local session: the board's value (its last flush may not have landed)
+  assert.equal(judgedAttention(config, "🟢 Working", { attention: "stopped" }), "working");
+});
+
+test("sync writes the local session only when it did not move on, and bumps its version", () => {
+  const s = session();
+  s.version = s.flushedVersion = 7;
+  const judged = { version: 7, attention: "working" as const, paused: undefined };
+  assert.equal(applyVerdictLocally(s, judged, "idle", "alive", at(40)), true);
+  assert.equal(s.attention, "idle");
+  assert.equal(s.attentionChangedAt, at(40).toISOString());
+  assert.equal(s.version, 8);
+  assert.equal(s.flushedVersion, 8); // sync writes the board itself
+
+  // a hook changed the session after sync read it: skipped
+  const moved = session();
+  moved.version = 8;
+  moved.flushedVersion = 7;
+  moved.attention = "waiting";
+  assert.equal(applyVerdictLocally(moved, judged, "idle", "alive", at(40)), false);
+  assert.equal(moved.attention, "waiting");
+  // same version but not flushed yet: the flusher has newer work, skipped
+  const pending = session();
+  pending.version = 7;
+  pending.flushedVersion = 6;
+  assert.equal(applyVerdictLocally(pending, judged, "idle", "alive", at(40)), false);
+  // the agent process is gone: nothing newer can come, applied
+  assert.equal(applyVerdictLocally(moved, judged, "stopped", "gone", at(40)), true);
+  assert.equal(moved.attention, "stopped");
+  assert.equal(moved.paused, false);
+});
+
+test("flush keeps attentionImmediate when a newer value landed after the snapshot", () => {
+  const s = session();
+  s.version = 5;
+  s.attentionImmediate = true;
+  settleImmediate(s, 4, undefined); // paused landed after the snapshot (version 4)
+  assert.equal(s.attentionImmediate, true);
+  settleImmediate(s, 5, Date.now() + 1000); // waiting for the debounce
+  assert.equal(s.attentionImmediate, true);
+  settleImmediate(s, 5, undefined);
+  assert.equal(s.attentionImmediate, false);
+});
+
+test("init adds missing options only to the attention field; the stage field reports them", () => {
+  const stage = [{ id: "s1", name: "Planning", color: "GRAY", description: "" }];
+  const wanted = [{ name: "Planning", color: "GRAY" }, { name: "Testing", color: "BLUE" }];
+  const st = planSelectField("Session stage", stage, wanted, false, false);
+  assert.equal(st.report, 'ERROR field "Session stage" is missing options: Testing');
+  assert.equal(st.update, undefined);
+  const att = planSelectField("Session attention", stage, wanted, true, true);
+  assert.match(att.report, /^would add options to field "Session attention": Testing/);
+  assert.equal(att.update?.length, 2);
+  assert.equal(planSelectField("x", stage, [wanted[0]], false, false).report, 'ok field "x"');
+});
+
+test("resolveSession: an unknown CLAUDE_CODE_SESSION_ID says where the id came from", () => {
+  assert.throws(() => resolveSession(undefined, { CLAUDE_CODE_SESSION_ID: "nope" }), /nope \(from CLAUDE_CODE_SESSION_ID\).*--session/);
+  assert.throws(() => resolveSession("nope", {}), (e: Error) => !e.message.includes("CLAUDE_CODE_SESSION_ID"));
+});
+
+test("config: durations must be positive numbers (the debounce may be 0)", () => {
+  const base = "project: { owner: a, number: 1 }\n";
+  for (const key of ["stale_minutes", "background_stale_minutes", "heartbeat_minutes", "attention_debounce_seconds"]) {
+    assert.throws(() => parseConfig(base + key + ": -5\n", "x.yml"), ConfigError, key);
+    assert.throws(() => parseConfig(base + key + ": soon\n", "x.yml"), ConfigError, key);
+  }
+  for (const key of ["stale_minutes", "background_stale_minutes", "heartbeat_minutes"]) {
+    assert.throws(() => parseConfig(base + key + ": 0\n", "x.yml"), ConfigError, key);
+  }
+  assert.equal(parseConfig(base + "attention_debounce_seconds: 0\n", "x.yml").attentionDebounceSeconds, 0);
+  assert.equal(parseConfig(base + "background_stale_minutes: 90\n", "x.yml").backgroundStaleMinutes, 90);
+  assert.equal(parseConfig(base + "stale_minutes: '45'\n", "x.yml").staleMinutes, 45);
 });
