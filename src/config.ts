@@ -28,6 +28,11 @@ export interface Config {
   /** Repositories whose branches bind issues automatically (default: any repo of the Project owner). */
   repos?: string[];
   staleMinutes: number;
+  /**
+   * A session in background (waiting for a process it started) does not move its heartbeat:
+   * it goes stale only after this long, and only where its agent process cannot be checked.
+   */
+  backgroundStaleMinutes: number;
   /** Minimum interval between heartbeat writes when nothing else changes. */
   heartbeatMinutes: number;
   attentionDebounceSeconds: number;
@@ -51,6 +56,9 @@ const DEFAULT_STAGE_NAMES: Record<Stage, string> = {
 const DEFAULT_ATTENTION_NAMES: Record<Attention, string> = {
   working: "🟢 Working",
   waiting: "🟡 Waiting",
+  background: "🔵 Background",
+  paused: "🟣 Paused",
+  idle: "🟠 Idle",
   stopped: "⚪ Stopped",
 };
 
@@ -123,6 +131,16 @@ export function parseConfig(text: string, path: string): Config {
     throw new ConfigError(`${path}: link.pull_request must be "off", "refs" or "closes".`);
   }
 
+  // durations: a zero or negative threshold would stop every session at once (the debounce may be 0)
+  const duration = (key: string, fallback: number, allowZero = false): number => {
+    const value = raw[key] ?? fallback;
+    const n = typeof value === "number" ? value : typeof value === "string" && value.trim() ? Number(value) : NaN;
+    if (!Number.isFinite(n) || n < 0 || (n === 0 && !allowZero)) {
+      throw new ConfigError(`${path}: ${key} must be a ${allowZero ? "non-negative" : "positive"} number (got ${JSON.stringify(value)}).`);
+    }
+    return n;
+  };
+
   return {
     path,
     project: { owner, number },
@@ -142,9 +160,10 @@ export function parseConfig(text: string, path: string): Config {
     },
     branchPattern: raw.branch_pattern ?? "^(\\d+)-",
     repos: Array.isArray(raw.repos) ? raw.repos.map(String) : undefined,
-    staleMinutes: Number(raw.stale_minutes ?? 30),
-    heartbeatMinutes: Number(raw.heartbeat_minutes ?? 5),
-    attentionDebounceSeconds: Number(raw.attention_debounce_seconds ?? 30),
+    staleMinutes: duration("stale_minutes", 30),
+    backgroundStaleMinutes: duration("background_stale_minutes", 240),
+    heartbeatMinutes: duration("heartbeat_minutes", 5),
+    attentionDebounceSeconds: duration("attention_debounce_seconds", 30, true),
     classify: {
       run: Array.isArray(raw.classify?.run) ? raw.classify.run.map(String) : [],
       review: Array.isArray(raw.classify?.review) ? raw.classify.review.map(String) : [],

@@ -13,7 +13,7 @@ Each issue card on the Project shows two fields, written by the session that own
 | Field | Values |
 |---|---|
 | **Session stage** | planning → experimentation → implementation ⇄ testing → review → validation → done · abandoned |
-| **Session attention** | 🟢 working · 🟡 waiting for you · ⚪ stopped |
+| **Session attention** | 🟢 working · 🟡 waiting for you · 🔵 background (waiting for its own process) · 🟣 paused · 🟠 idle · ⚪ stopped |
 
 - The AI assists every stage, including review, validation and done: it writes the validation script, watches logs and hardware while a person tests, checks that the required tests were really done and writes the final report.
 - One session per issue. Parallel work goes into sub-issues.
@@ -28,7 +28,7 @@ npm install -g https://github.com/wjsan/ai-session-flow/tarball/v0.4.1
 ```
 
 1. **Configure.** Copy [examples/ai-session-flow.yml](examples/ai-session-flow.yml) to `.ai-session-flow.yml` in your repository and set the Project owner and number. The CLI looks for the file from the current folder upwards, so one file in a parent folder covers several repositories.
-2. **Create the fields.** `ai-session-flow init` creates the session fields on the Project and checks the board map. It never changes existing fields; `--dry-run` shows what it would do.
+2. **Create the fields.** `ai-session-flow init` creates the session fields on the Project and checks the board map. On an existing attention field it only adds the options it lacks (the values added in 0.5: 🔵 Background, 🟣 Paused, 🟠 Idle), keeping every existing option and the values items already have; it never renames or deletes anything. On the stage field it only reports missing options (usually the config's names do not match the board; adding them would create duplicate columns). `--dry-run` shows what it would do. Until you run it, a value whose option is missing is written as the closest older one (background → working, paused → waiting, idle → stopped) and the session is told once. On such a board, another machine (or the scheduled workflow) reads a background session as working and a paused one as waiting, so they lose their protection there: a paused session can be taken over once its heartbeat is stale, and a background one goes stale after `stale_minutes`. Run `init` to get them.
 3. **Use it in a session:**
 
 ```sh
@@ -65,7 +65,9 @@ The plugin brings its own copy of the CLI (Node.js 20+ is still required). It ac
 |---|---|
 | Session start | Tells Claude how the session is tracked and how to bind an issue. |
 | Prompt sent, tool finished | Attention 🟢 working. |
-| Permission requested, end of turn, idle | Attention 🟡 waiting (after the debounce). |
+| End of turn, with a background task (Bash or subagent in background) still running, when the turn started one or was not started by your prompt (a finished task woke the agent) | Attention 🔵 background: nobody is needed, the work goes on. A dev server or watcher started earlier does not count when the agent answers your prompt: that reply shows 🟡. |
+| Permission requested, end of turn, idle, API error at the end of the turn | Attention 🟡 waiting (after the debounce). An idle notification leaves 🔵 background and 🟣 paused as they are. |
+| `/ai-session-flow:pause` | Attention 🟣 paused at once, until your next prompt (see below). |
 | Session end | Attention ⚪ stopped. |
 | File edited in a git repository (edit tools, shell redirections, `sed -i`, commits) | Stage implementation. |
 | Build, test or run command | Stage experimentation before any code change, testing after. |
@@ -85,7 +87,9 @@ link:
 
 the plugin, right after a `gh pr create` in a session bound to an issue, appends one line to the new pull request's body: `Refs owner/repo#N` (`Closes owner/repo#N` with `closes`), always with the full reference so it works across repositories. A body that already mentions the issue (`#N`, `GH-N`, `owner/repo#N`, its URL, with or without a closing keyword; not inside an HTML comment) is left untouched, and the card's history says `🔗 linked PR owner/repo#M`. Each `gh pr create` of the session is linked, several in one turn included. The pull request is found from the URL `gh pr create` printed; when there is none, from the newest open pull request of the current branch in the repository of `origin`, whose head is in that same repository. So in a fork clone (`origin` is your fork, the pull request is on the parent repository) that fallback finds nothing; the URL path still works. It is off by default so a team's own linking rule stays untouched. Only `gh pr create` links: custom `classify.review` patterns move the stage only. About `closes`: GitHub closes the issue when the pull request is merged into the repository's **default** branch. If the default branch is your validation branch (e.g. `develop`), the issue closes at the merge, before anyone validated it; on any other base branch GitHub ignores the keyword. `refs` never closes anything.
 
-At session start the plugin also runs **sync** (at most every 5 minutes): work merged into the validation branch moves from review to validation — after the release, with `ready: release-after-merge` — and sessions that died become ⚪. Run `ai-session-flow sync` to do it by hand.
+**Pausing a session.** Leaving the PC and want the board to say so instead of "waiting for you"? Type `/ai-session-flow:pause` (the full name: a bare `/pause` may belong to another plugin and is left alone). The session shows 🟣 paused right away and keeps its issues: no other session takes them over, however old the heartbeat. A background task that wakes the agent shows 🟢 working while it acts, then 🟣 paused again. Your next prompt resumes it. With the npm install you can also type `! ai-session-flow attention paused` in the prompt (Claude Code gives that shell the session id in `CLAUDE_CODE_SESSION_ID`; every process the agent starts inherits it, so a CLI call from a nested tool acts on that session — pass `--session` to choose another). The hook stops the pause prompt before it reaches the model, so pausing costs no tokens; if your Claude Code version does not let it, the command runs the CLI itself and the model answers one word.
+
+At session start the plugin also runs **sync** (at most every 5 minutes): work merged into the validation branch moves from review to validation — after the release, with `ready: release-after-merge` — and sessions that died become ⚪. A session shown as working whose heartbeat is stale but whose Claude Code process is still running on this machine (Esc interrupt, connection lost: no event tells it) becomes 🟠 idle instead; its next prompt or tool call brings it back to 🟢. Run `ai-session-flow sync` to do it by hand.
 
 Hooks only change a local file and return in about 0.1 s. A background process sends the changes to GitHub, all fields in one request, a few seconds later. If another session takes an issue, Claude is told at its next tool call.
 
@@ -98,7 +102,7 @@ A pull request merged at night should show the issue as ready to validate in the
 1. Copy [examples/sync-workflow.yml](examples/sync-workflow.yml) to `.github/workflows/ai-session-flow-sync.yml` in the repository that holds `.ai-session-flow.yml`. It is pinned to a release tag on purpose: the workflow runs with your token, so update the tag (in `uses:` and `version`) when you choose to; a commit SHA is safest.
 2. Add the secret `AI_SESSION_FLOW_TOKEN`: a classic personal access token with the `repo` and `project` scopes (or a GitHub App token) that can read every repository of the Project and write the Project. The default Actions token cannot write Projects.
 
-It runs `ai-session-flow sync` every 30 minutes (and on demand from the Actions tab). In the workflow there are no local sessions, so only the time rules apply: a session shown as working with no activity for `stale_minutes` becomes ⚪.
+It runs `ai-session-flow sync` every 30 minutes (and on demand from the Actions tab). In the workflow there are no local sessions, so only the time rules apply: a session shown as working with no activity for `stale_minutes` becomes ⚪, and one shown in background after `background_stale_minutes` (default 4 h). Waiting, paused and idle sessions are never stopped by age alone. 🟠 idle is only written by a sync on the session's own machine.
 
 ### Other agents (Codex, Cursor, …)
 
