@@ -72,8 +72,18 @@ The plugin brings its own copy of the CLI (Node.js 20+ is still required). It ac
 | `gh pr create` | Stage review. |
 | Switch to or work on a branch named `<issue>-slug` | Binds that issue (repositories of the Project owner, or `repos` in the config). |
 | Your prompt names an issue (`#N`, `owner/repo#N`, URL) while none is bound | Binds that issue. |
+| `gh pr create`, with `link.pull_request: refs` or `closes` (off by default) | Adds `Refs owner/repo#N` (or `Closes …`) to the pull request body when it does not mention the bound issue. |
 
 Each issue gets **one status card** comment, kept current by the plugin: stage, session, branch (pushed by the plugin; nothing is committed), the last request and the agent's last reply, and a short history. It is updated when the stage advances or a session takes the issue, edited in place while it is the last comment, and posted again at the bottom (the old one minimized as outdated) when people commented after it or when the issue is ready to validate, so it never piles up. The agent writes nothing extra: no chat noise, no extra tokens. Note that the card quotes your last request and the agent's last reply on the issue. An issue is bound when the session switches to or works on a branch named after it, or when you name it in a prompt (`#N`, `owner/repo#N` or its URL) while none is bound.
+
+**Linking the pull request (optional).** `sync` finds an issue's pull requests from their mentions of it and from branches named `<issue>-slug`. When neither exists, the merge goes unseen and the issue stays in review. With
+
+```yaml
+link:
+  pull_request: refs   # off (default) | refs | closes
+```
+
+the plugin, right after a `gh pr create` in a session bound to an issue, appends one line to the new pull request's body: `Refs owner/repo#N` (`Closes owner/repo#N` with `closes`), always with the full reference so it works across repositories. A body that already mentions the issue (`#N`, `GH-N`, `owner/repo#N`, its URL, with or without a closing keyword; not inside an HTML comment) is left untouched, and the card's history says `🔗 linked PR owner/repo#M`. Each `gh pr create` of the session is linked, several in one turn included. The pull request is found from the URL `gh pr create` printed; when there is none, from the newest open pull request of the current branch in the repository of `origin`, whose head is in that same repository. So in a fork clone (`origin` is your fork, the pull request is on the parent repository) that fallback finds nothing; the URL path still works. It is off by default so a team's own linking rule stays untouched. Only `gh pr create` links: custom `classify.review` patterns move the stage only. About `closes`: GitHub closes the issue when the pull request is merged into the repository's **default** branch. If the default branch is your validation branch (e.g. `develop`), the issue closes at the merge, before anyone validated it; on any other base branch GitHub ignores the keyword. `refs` never closes anything.
 
 At session start the plugin also runs **sync** (at most every 5 minutes): work merged into the validation branch moves from review to validation — after the release, with `ready: release-after-merge` — and sessions that died become ⚪. Run `ai-session-flow sync` to do it by hand.
 
