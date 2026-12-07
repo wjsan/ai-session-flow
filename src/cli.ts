@@ -2,12 +2,14 @@
 import { loadConfig } from "./config.js";
 import { abandon, attention, bind, checkpoint, focus, LockError, stage, start } from "./commands.js";
 import { sync } from "./sync.js";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { flushLoop, flushOnce } from "./flush.js";
 import { handleFlushHook, handleHook, type HookInput } from "./hooks.js";
 import { init } from "./init.js";
 import { SETTABLE_ATTENTION, STAGES, type Attention, type ProgressStage } from "./stages.js";
 import { listSessions, resolveSession } from "./state.js";
+import { collectUsage, formatUsage, parsePeriod, transcriptsRoot, usageReport } from "./usage.js";
+import { parseArgs, str, type Args } from "./args.js";
 import { VERSION } from "./version.js";
 
 const HELP = `ai-session-flow ${VERSION} — track AI coding sessions on a GitHub Project board
@@ -31,6 +33,11 @@ Usage: ai-session-flow <command> [options]
                                    (agents with the plugin write a checkpoint block in their reply instead)
   sync [--json]                    move merged work to validation, stop dead sessions (whole Project)
   status [--json]                  list the sessions on this machine
+  usage --since <date> [--until <date>] [--project <text>] [--dir <path>] [--json]
+                                   compare the token usage of tracked and untracked sessions
+                                   from the local Claude Code transcripts (no network); dates are
+                                   local days, --until included; a session counts by its start
+                                   time, with all its calls
   flush [--loop]                   send the session's pending changes to GitHub
   hook                             handle an agent hook event (JSON on stdin); used by the plugins
   hook-flush                       send the session to GitHub from an async hook (JSON on stdin)
@@ -41,36 +48,6 @@ Common options:
 
 Issues: owner/repo#N, repo#N, #N (current repo) or an issue URL.
 Config: .ai-session-flow.yml from the current folder upwards, or ~/.ai-session-flow/config.yml.`;
-
-interface Args {
-  positional: string[];
-  flags: Record<string, string | true>;
-}
-
-const BOOLEAN_FLAGS = new Set(["force", "no-comment", "end", "json", "dry-run", "help", "version", "loop"]);
-
-function parseArgs(argv: string[]): Args {
-  const positional: string[] = [];
-  const flags: Record<string, string | true> = {};
-  for (let i = 0; i < argv.length; i++) {
-    const a = argv[i];
-    if (a.startsWith("--")) {
-      const [name, inline] = a.slice(2).split("=", 2);
-      if (inline !== undefined) flags[name] = inline;
-      else if (BOOLEAN_FLAGS.has(name)) flags[name] = true;
-      else {
-        const value = argv[++i];
-        if (value === undefined) throw new Error(`--${name} needs a value.`);
-        flags[name] = value;
-      }
-    } else positional.push(a);
-  }
-  return { positional, flags };
-}
-
-function str(flag: string | true | undefined): string | undefined {
-  return typeof flag === "string" ? flag : undefined;
-}
 
 function sessionId(args: Args): string {
   return resolveSession(str(args.flags.session)).id;
@@ -202,6 +179,16 @@ async function main(argv: string[]): Promise<number> {
           console.log(`  ${key === s.focus ? "*" : " "} ${key}  ${i.max}${i.active.length ? ` (active: ${i.active.join(", ")})` : ""}${flags ? ` [${flags}]` : ""}`);
         }
       }
+      return 0;
+    }
+    case "usage": {
+      const since = str(args.flags.since);
+      if (!since) throw new Error("usage needs --since <date> (YYYY-MM-DD).");
+      const opts = { ...parsePeriod(since, str(args.flags.until)), project: str(args.flags.project), dir: str(args.flags.dir) };
+      const root = opts.dir ?? transcriptsRoot();
+      if (!existsSync(root)) console.error(`note: no transcripts at ${root} (set CLAUDE_CONFIG_DIR or pass --dir).`);
+      const report = usageReport(await collectUsage(opts), opts);
+      console.log(args.flags.json ? JSON.stringify(report, null, 2) : formatUsage(report));
       return 0;
     }
     default:

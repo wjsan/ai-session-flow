@@ -24,7 +24,7 @@ Each issue card on the Project shows two fields, written by the session that own
 Requirements: Node.js 20 or newer, and a GitHub token with the `repo` and `project` scopes. The CLI uses `GH_TOKEN`, then `GITHUB_TOKEN`, then the login of the [GitHub CLI](https://cli.github.com/) (`gh auth login --scopes project`).
 
 ```sh
-npm install -g https://github.com/wjsan/ai-session-flow/tarball/v0.4.1
+npm install -g https://github.com/wjsan/ai-session-flow/tarball/v0.5.0
 ```
 
 1. **Configure.** Copy [examples/ai-session-flow.yml](examples/ai-session-flow.yml) to `.ai-session-flow.yml` in your repository and set the Project owner and number. The CLI looks for the file from the current folder upwards, so one file in a parent folder covers several repositories.
@@ -94,6 +94,30 @@ At session start the plugin also runs **sync** (at most every 5 minutes): work m
 Hooks only change a local file and return in about 0.1 s. A background process sends the changes to GitHub, all fields in one request, a few seconds later. If another session takes an issue, Claude is told at its next tool call.
 
 Run `ai-session-flow help` for every command. A second session trying to bind an issue held by a live session is refused (exit code 3); `--force` takes it over, and the first session stops writing to that issue.
+
+### Measuring the cost
+
+The plugin adds a short text at session start (read from the cache afterwards) and, rarely, a notice. Everything else runs as code with no model call. To check what that means in your real use, compare the sessions the plugin tracked with the ones it did not:
+
+```sh
+ai-session-flow usage --since 2026-11-01                          # every session started since that day
+ai-session-flow usage --since 2026-11-01 --until 2026-11-30 --project my-repo --json
+```
+
+It reads Claude Code's local transcripts (`$CLAUDE_CONFIG_DIR/projects`, else `~/.claude/projects`, on Windows, macOS and Linux; `--dir` points elsewhere), one line at a time. No network, no model call: it costs no tokens. A session is **tracked** when `~/.ai-session-flow/sessions` (or `AI_SESSION_FLOW_HOME`) has a file with its id. `--project` keeps the sessions whose folder contains the text (`\` and `/` alike, case ignored). Dates are local calendar days and `--until` includes the day named. A session is selected by its **start time**, and then all its calls count, even those made after `--until`. A file that cannot be read is left out with a note on stderr.
+
+What it shows, per group (tracked, untracked): the 25th, 50th (median), 75th and 90th percentiles of tokens per API call, per prompt you wrote and per session, and of API calls per session; for each tracked session, the **plugin share**.
+
+- **Tokens** are input-token equivalents, so one number reflects the cost: input 1, cache write 1.25 (2 for the 1-hour cache), cache read 0.1, output 5, the ratios of Anthropic's current prices to the input price, the same for every model, so no price table is needed. Subagents count in their session (their calls are also shown apart). One API response written on several lines is counted once, and so is a call copied into another session's file when a session is forked or resumed: it counts in the session where it first appeared. Sessions with no API call (opened and closed) are left out of the numbers; the output says how many.
+- **Prompts** are what you typed: tool results, compact summaries, slash commands, interruption markers and messages from subagents or task notifications are not prompts. A prompt you typed while the agent was busy (queued) counts.
+- **Plugin share** is an estimate: the injected text counted as characters / 4, re-read in every later call of the same transcript (main thread or subagent) until a `/compact`, over everything those calls read. It shows `-` when no call re-read it.
+
+How to read the numbers:
+
+- **Variance is large.** The same task costs very different amounts from one run to the next; the median and the spread between p25 and p75 say more than any single session.
+- **Small samples say little.** Under 10 sessions in a group the output warns you; a difference between groups smaller than their p25–p75 spread is noise.
+- **Compare like with like.** Projects and kinds of work cost very different amounts: use `--project` and the same period for both groups, or the comparison measures the workload, not the plugin.
+- **The format is Claude Code's, and internal.** Lines it does not understand are skipped; Claude Code deletes transcripts after `cleanupPeriodDays` (30 by default), so older periods are empty.
 
 ### Keep the board current with no session open (optional)
 
