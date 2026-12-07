@@ -24,6 +24,15 @@ export function setAttention(s: SessionState, value: Attention, now: Date, immed
   touch(s, now);
 }
 
+/**
+ * `ai-session-flow attention <value>`: written at once. `paused` sets the session's paused flag
+ * (it survives tool use and ends of turn); any other value clears it.
+ */
+export function setExplicitAttention(s: SessionState, value: Attention, now: Date): void {
+  s.paused = value === "paused";
+  setAttention(s, value, now, true);
+}
+
 /** An issue the session can still write to. */
 export function usable(issue: IssueState | undefined): issue is IssueState {
   return !!issue && !issue.lost && issue.max !== "abandoned";

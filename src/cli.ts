@@ -6,7 +6,7 @@ import { readFileSync } from "node:fs";
 import { flushLoop, flushOnce } from "./flush.js";
 import { handleFlushHook, handleHook, type HookInput } from "./hooks.js";
 import { init } from "./init.js";
-import { isAttention, STAGES, type ProgressStage } from "./stages.js";
+import { SETTABLE_ATTENTION, STAGES, type Attention, type ProgressStage } from "./stages.js";
 import { listSessions, resolveSession } from "./state.js";
 import { VERSION } from "./version.js";
 
@@ -22,8 +22,9 @@ Usage: ai-session-flow <command> [options]
   focus <issue>                    set the issue for actions that have no branch
   stage <stage> [--issue <issue>] [--end]
                                    enter (or end, with --end) a stage: ${STAGES.join(", ")}
-  attention <working|waiting|stopped>
+  attention <${SETTABLE_ATTENTION.join("|")}>
                                    set the attention on every issue the session holds
+                                   (paused stays until the next prompt; idle is set by sync only)
   abandon [<issue>]                abandon the issue (default: branch or focus) and release the lock
   checkpoint [--issue <issue>] (--body <text> | --body-file <file>)
                                    rewrite this session's checkpoint comment and push the issue branch
@@ -35,7 +36,8 @@ Usage: ai-session-flow <command> [options]
   hook-flush                       send the session to GitHub from an async hook (JSON on stdin)
 
 Common options:
-  --session <id>                   session to act on (default: $AI_SESSION_FLOW_SESSION, then the last one used)
+  --session <id>                   session to act on (default: $AI_SESSION_FLOW_SESSION, then
+                                   $CLAUDE_CODE_SESSION_ID, then the last one used)
 
 Issues: owner/repo#N, repo#N, #N (current repo) or an issue URL.
 Config: .ai-session-flow.yml from the current folder upwards, or ~/.ai-session-flow/config.yml.`;
@@ -148,8 +150,8 @@ async function main(argv: string[]): Promise<number> {
     }
     case "attention": {
       const value = rest[0];
-      if (!value || !isAttention(value)) throw new Error("attention needs working, waiting or stopped.");
-      await attention(sessionId(args), value);
+      if (!value || !(SETTABLE_ATTENTION as readonly string[]).includes(value)) throw new Error(`attention needs one of: ${SETTABLE_ATTENTION.join(", ")}.`);
+      await attention(sessionId(args), value as Attention);
       console.log(value);
       return 0;
     }
@@ -178,8 +180,10 @@ async function main(argv: string[]): Promise<number> {
       else {
         for (const x of r.toValidation) console.log(`→ validation  ${x.issue}  (${x.reason})`);
         for (const x of r.waiting) console.log(`  review      ${x.issue}  (${x.reason})`);
+        for (const x of r.idle) console.log(`🟠 idle        ${x.issue}  (${x.reason})`);
         for (const x of r.stopped) console.log(`⚪ stopped     ${x.issue}  (${x.reason})`);
-        if (!r.toValidation.length && !r.waiting.length && !r.stopped.length) console.log("nothing to change");
+        for (const n of r.notes) console.log(`note: ${n}`);
+        if (!r.toValidation.length && !r.waiting.length && !r.idle.length && !r.stopped.length) console.log("nothing to change");
       }
       return 0;
     }
@@ -192,7 +196,7 @@ async function main(argv: string[]): Promise<number> {
       if (!sessions.length) console.log("no sessions on this machine");
       for (const s of sessions) {
         const pending = s.version !== s.flushedVersion && Object.keys(s.issues).length ? "  (changes not on GitHub yet)" : "";
-        console.log(`${s.agent}:${s.machine}:${s.id}  ${s.attention}  last ${s.lastActivity}${pending}`);
+        console.log(`${s.agent}:${s.machine}:${s.id}  ${s.attention}${s.paused && s.attention !== "paused" ? " (paused)" : ""}  last ${s.lastActivity}${pending}`);
         for (const [key, i] of Object.entries(s.issues)) {
           const flags = [i.lost && "lost", i.bind && "bind pending", i.release && "release pending"].filter(Boolean).join(", ");
           console.log(`  ${key === s.focus ? "*" : " "} ${key}  ${i.max}${i.active.length ? ` (active: ${i.active.join(", ")})` : ""}${flags ? ` [${flags}]` : ""}`);

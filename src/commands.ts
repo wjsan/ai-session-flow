@@ -3,7 +3,7 @@ import { findConfigPath } from "./config.js";
 import { flushOnce } from "./flush.js";
 import { gitInfo } from "./git.js";
 import { formatRef, issueFromBranch, parseIssueRef } from "./issue-ref.js";
-import { applyStage, requestBind, queueCard, requestRelease, setAttention, usable } from "./local.js";
+import { applyStage, requestBind, queueCard, requestRelease, setAttention, setExplicitAttention, usable } from "./local.js";
 import type { Attention, ProgressStage } from "./stages.js";
 import { newSession, saveSession, updateSession, type SessionState } from "./state.js";
 import { sessionConfig } from "./flush.js";
@@ -91,7 +91,7 @@ export async function stage(id: string, issueText: string | undefined, name: Pro
 }
 
 export async function attention(id: string, value: Attention): Promise<void> {
-  mutate(id, (s) => setAttention(s, value, new Date(), true));
+  mutate(id, (s) => setExplicitAttention(s, value, new Date()));
   await flushAndCheck(id);
 }
 

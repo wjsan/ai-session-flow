@@ -1,7 +1,8 @@
 /**
  * Reconciliation (spec §9): what changes while no session is writing.
  * - review → validation when the work is ready to validate (merged, and the release when required);
- * - a session whose agent is gone, or that stopped working long ago, becomes ⚪ stopped.
+ * - a session whose agent is gone, or that stopped working long ago, becomes ⚪ stopped, or 🟠 idle
+ *   when its agent process is still alive on this machine (spec §7).
  * Runs from `ai-session-flow sync`, at session start (async hook) and in the scheduled workflow.
  */
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
@@ -10,8 +11,9 @@ import { agentAlive, listProcesses, type ProcessInfo } from "./agent-process.js"
 import type { Config } from "./config.js";
 import { fieldNames, isStale } from "./flush.js";
 import { formatRef } from "./issue-ref.js";
+import { attentionFromName, attentionOption } from "./attention.js";
+import type { Attention } from "./stages.js";
 import {
-
   forwardColumn,
   getProject,
   issuePullRequests,
@@ -23,7 +25,7 @@ import {
   type ReleaseInfo,
 } from "./project.js";
 import { publishCard } from "./card.js";
-import { listSessions, sessionKey, stateDir, updateSession } from "./state.js";
+import { listSessions, sessionKey, stateDir, updateSession, type SessionState } from "./state.js";
 
 export interface Readiness {
   ready: boolean;
@@ -50,10 +52,91 @@ export function readiness(config: Config, prs: PullRequestInfo[], releases: Rele
   return { ready: true, reason: `merged: ${list}; release ${release.tagName} published after the merge` };
 }
 
+/** What sync knows about the holder's agent process: only sessions of this machine can be checked. */
+export type ProcessState = "alive" | "gone" | "unknown";
+
+/**
+ * Attention sync writes for an issue, or undefined to leave it (spec §7). Pure.
+ * - agent process gone (this machine) → stopped, whatever the value;
+ * - working with a stale heartbeat → idle when the process is alive (interrupt, API error, lost
+ *   connection: no event tells it), stopped when it cannot be checked;
+ * - background → stopped after background_stale_minutes, only when the process cannot be checked
+ *   (its heartbeat does not move while the process runs);
+ * - waiting, paused and idle are never moved by age alone.
+ */
+export function attentionVerdict(
+  config: Config,
+  attention: Attention | undefined,
+  heartbeat: string | undefined,
+  now: Date,
+  agent: ProcessState,
+): { to: "idle" | "stopped"; reason: string } | undefined {
+  if (attention === "stopped") return undefined;
+  if (agent === "gone") return { to: "stopped", reason: "agent process is gone" };
+  const silent = `no activity since ${heartbeat ?? "ever"}`;
+  if (attention === "working" && isStale(config, heartbeat, now)) {
+    return agent === "alive" ? { to: "idle", reason: `${silent}, agent still running` } : { to: "stopped", reason: silent };
+  }
+  if (attention === "background" && agent === "unknown" && isStale(config, heartbeat, now, config.backgroundStaleMinutes)) {
+    return { to: "stopped", reason: silent };
+  }
+  return undefined;
+}
+
+/**
+ * The attention sync judges for an issue. When the holder session is on this machine its own
+ * value counts, not the board's: the board may show a fallback option (a Project without the
+ * newer options shows background as working), and a paused session stays paused while a task
+ * re-invoked it. Without a local session, the board's value. Pure.
+ */
+export function judgedAttention(
+  config: Config,
+  boardName: string | undefined,
+  session?: Pick<SessionState, "attention" | "paused">,
+): Attention | undefined {
+  // an ended session whose last flush did not land: the board's value is what needs fixing
+  if (!session || session.attention === "stopped") return attentionFromName(config, boardName);
+  if (session.paused) return "paused";
+  return session.attention;
+}
+
+/**
+ * Writes sync's verdict to the local session (D11), unless the session changed since sync read it
+ * (`judged`, the copy sync judged) or has changes its flusher has not sent yet: then the session is
+ * newer than the verdict and is left alone (returns false). An agent process that is gone cannot
+ * change it any more. Version and attentionChangedAt move as with any change; sync writes the
+ * board itself, so the new version counts as flushed. Mutates `s` only.
+ */
+export function applyVerdictLocally(
+  s: SessionState,
+  judged: Pick<SessionState, "version" | "attention" | "paused">,
+  to: "idle" | "stopped",
+  agent: ProcessState,
+  now: Date,
+): boolean {
+  if (agent !== "gone") {
+    const unchanged = s.version === judged.version && s.attention === judged.attention && !!s.paused === !!judged.paused;
+    // an ended session (stopped) has no flusher left to send what is pending: sync does it
+    if (!unchanged || (s.version !== s.flushedVersion && s.attention !== "stopped")) return false;
+  }
+  if (s.attention !== to) {
+    s.attention = to;
+    s.attentionChangedAt = now.toISOString();
+  }
+  if (to === "stopped") s.paused = false;
+  const wasFlushed = s.version === s.flushedVersion;
+  s.version += 1;
+  if (wasFlushed) s.flushedVersion = s.version;
+  return true;
+}
+
 export interface SyncReport {
   toValidation: { issue: string; reason: string }[];
   waiting: { issue: string; reason: string }[];
+  idle: { issue: string; reason: string }[];
   stopped: { issue: string; reason: string }[];
+  /** One line per run when the attention field lacks an option and a fallback was written (D9). */
+  notes: string[];
 }
 
 export async function sync(config: Config, opts: { now?: Date; processes?: ProcessInfo[] } = {}): Promise<SyncReport> {
@@ -62,8 +145,10 @@ export async function sync(config: Config, opts: { now?: Date; processes?: Proce
   const project = await getProject(config.project.owner, config.project.number);
   const items = await listProjectItems(project, fieldNames(config));
   const boardOptions = config.board ? project.fields.get(config.board.field)?.options : undefined;
-  const report: SyncReport = { toValidation: [], waiting: [], stopped: [] };
+  const attentionOptions = project.fields.get(f.attention)?.options;
+  const report: SyncReport = { toValidation: [], waiting: [], idle: [], stopped: [], notes: [] };
   const writes: FieldWrite[] = [];
+  let fallbackNoted = false;
   const cards: { ref: { owner: string; repo: string; number: number }; reason: string }[] = [];
 
   let releases: ReleaseInfo[] | undefined;
@@ -74,6 +159,8 @@ export async function sync(config: Config, opts: { now?: Date; processes?: Proce
   // local sessions whose agent process is known: alive or gone
   const local = new Map(listSessions().map((s) => [sessionKey(s), s]));
   const processes = opts.processes ?? ([...local.values()].some((s) => s.agentPid) ? listProcesses() : []);
+  // session id → the value written to it, or false when it was newer than the verdict
+  const localVerdicts = new Map<string, "idle" | "stopped" | false>();
 
   for (const item of items) {
     const key = formatRef(item);
@@ -97,27 +184,38 @@ export async function sync(config: Config, opts: { now?: Date; processes?: Proce
       report.waiting.push({ issue: key, reason: r.reason });
     }
 
-    // attention: only a live session can be working or waiting
+    // attention: only a live session can be working, waiting, in background or paused
     const attention = v[f.attention];
     if (attention && attention !== config.attention.stopped) {
       const holder = v[f.session];
       const session = holder ? local.get(holder) : undefined;
-      let reason: string | undefined;
-      if (session?.agentPid && processes.length && !agentAlive(processes, session.agentPid)) {
-        reason = "agent process is gone";
-      } else if (attention === config.attention.working && isStale(config, v[f.heartbeat], now)) {
-        // a session waiting for the person can stay idle for hours: only "working" goes stale
-        reason = `no activity since ${v[f.heartbeat] ?? "ever"}`;
-      }
-      if (reason) {
-        writes.push({ itemId: item.itemId, field: f.attention, option: config.attention.stopped });
-        report.stopped.push({ issue: key, reason });
+      const agent: ProcessState =
+        session?.agentPid && processes.length ? (agentAlive(processes, session.agentPid) ? "alive" : "gone") : "unknown";
+      // the local session's own value and last activity when it is on this machine (never the fallback board name)
+      const judged = judgedAttention(config, attention, session);
+      const heartbeat = session && !(Date.parse(session.lastActivity) <= Date.parse(v[f.heartbeat] ?? "")) ? session.lastActivity : v[f.heartbeat];
+      const verdict = attentionVerdict(config, judged, heartbeat, now, agent);
+      if (verdict) {
         if (session) {
-          updateSession(session.id, (s) => {
-            if (s) s.attention = "stopped";
-            return s;
-          });
+          // the local session follows (D11), once for all its issues; a session that moved on
+          // meanwhile is newer than the verdict, and its issues are left to its flusher
+          if (!localVerdicts.has(session.id)) {
+            let ok = false;
+            updateSession(session.id, (s) => {
+              if (s) ok = applyVerdictLocally(s, session, verdict.to, agent, now);
+              return s;
+            });
+            localVerdicts.set(session.id, ok ? verdict.to : false);
+          }
+          if (localVerdicts.get(session.id) !== verdict.to) continue;
         }
+        const option = attentionOption(config, verdict.to, attentionOptions);
+        if (option.fallback && !fallbackNoted) {
+          report.notes.push(`field "${f.attention}" has no option "${config.attention[verdict.to]}": wrote "${option.name}" instead. Run \`ai-session-flow init\` to add the missing options.`);
+          fallbackNoted = true;
+        }
+        if (option.name !== attention) writes.push({ itemId: item.itemId, field: f.attention, option: option.name });
+        report[verdict.to].push({ issue: key, reason: verdict.reason });
       }
     }
   }

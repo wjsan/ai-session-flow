@@ -43,10 +43,21 @@ Rules:
 | Value | Meaning | Signal |
 |---|---|---|
 | 🟢 **working** | The agent is running. | A prompt was sent or a tool ran. |
-| 🟡 **waiting** | The agent stopped and needs the person: a question, a permission prompt, or end of turn. | Agent "stop" / "notification" events. |
-| ⚪ **stopped** | No live session. Either it ended, or its heartbeat is stale (§7), or the issue moved to a stage that needs a new session (e.g. merged → validation). | Session end, stale heartbeat, reconciliation. |
+| 🟡 **waiting** | The agent stopped and needs the person: a question, a permission prompt, an API error, or end of turn. | Agent "stop", "stop failure" and "notification" events. |
+| 🔵 **background** | The agent stopped and waits for a process it started (a background shell, subagent, monitor), not for the person. | End of a turn that leaves a background task running. |
+| 🟣 **paused** | The person paused the session on purpose. | Explicit command only (`attention paused`, the plugin's pause command). |
+| 🟠 **idle** | The session is alive but does nothing, for an unknown reason (Esc interrupt, lost connection, hang). | Reconciliation only (§7): no event exists for it. |
+| ⚪ **stopped** | No live session. Either it ended, or its heartbeat is stale (§7), or the issue moved to a stage that needs a new session (e.g. merged → validation). | Session end, stale heartbeat, agent process gone, reconciliation. |
 
-Attention flips at every turn, so writes are debounced (default: at most one write per issue every 30 s, latest value wins).
+Board option order: working, waiting, background, paused, idle, stopped.
+
+- **background.** At the end of a turn, the list of background tasks the agent reports (Claude Code's `background_tasks` in the Stop event) decides, with one rule: a task not finished counts only when the turn started background work, or when the turn did not start from the person's prompt (the agent was re-invoked by a finished task or a wake-up: no prompt since the previous end of turn). Then → background, otherwise waiting. A long-lived task started earlier (dev server, watcher, monitor) therefore does not turn into background a reply to the person's prompt that asks them something. Remaining limit: a turn re-invoked by a task while another long-lived one runs shows background even if its reply asks the person something; and a turn started by a prompt that both starts a task and asks a question shows background. A status counts as finished only when it clearly is (completed, failed, killed, stopped, cancelled, …). Agents that do not send the list fall back to a mark set when a tool call of the turn starts background work (`run_in_background`, or a subagent launched asynchronously). The idle notification does not override background. When the task ends the agent is re-invoked: tool use → working, and the next end of turn applies the same rule. Scheduled wake-ups (crons, loops) are ignored: they can be hours away.
+- **paused.** A session flag, not just the current value: tool use while paused (a background task waking the agent) shows working, and the end of turn shows paused again. A permission prompt shows waiting (someone is needed now) and the flag stays; the idle notification then leaves that waiting alone (it brings back paused only from working). A new, resumed or cleared session starts unpaused; a compaction keeps the flag. Only the next prompt, or an explicit `attention working|waiting|background|stopped`, clears it; the pause command's own prompt does not. That prompt is recognised only as the whole prompt `/ai-session-flow:pause`, Claude Code's `<command-name>/ai-session-flow:pause</command-name>` form at its start, or the command's expanded body (its marker on a line of its own, in a prompt under 1000 characters): a pasted diff or transcript that quotes them is a normal prompt. Written at once, with no debounce. A paused session keeps its issues (§7).
+- **idle.** Written by reconciliation when a session shown as working has a stale heartbeat but its agent process is still alive on the machine doing the reconciliation. It does not hold the issue. The session's next event brings it back to working.
+
+Attention flips at every turn, so writes are debounced (default: at most one write per issue every 30 s, latest value wins). Explicit commands, the pause and the end of a paused turn are written at once.
+
+**Projects created before background/paused/idle existed** have the field with three options. `init` adds the missing options to the existing field, sending every existing option with its id, so nothing is renamed or deleted and items keep their values (`init --dry-run` lists them first). Until then, writing a missing value falls back to the closest existing one (background → working, paused → waiting, idle → stopped): one notice per session at flush, one report line per sync run. On such a board the stored value says working for a background session and waiting for a paused one: reconciliation on the session's own machine judges by the local session file, not by the board, but another machine and the scheduled workflow cannot tell, and `bind` there sees an ordinary holder (paused loses its hold, background goes stale after `stale_minutes`). Holding a paused issue and the background threshold need `init`. On the stage field `init` only reports missing options: there a missing name usually means the config does not match the board, and adding it would create duplicate columns.
 
 ## 5. Where the status lives
 
@@ -119,13 +130,19 @@ Until the condition is met, the issue stays in review with attention ⚪, and re
 
 ## 7. Staleness
 
-A session can die without notice (terminal closed, crash). Every write updates `Session heartbeat`. A session whose heartbeat is older than the threshold (default 30 min) is **stale**. A stale session, or one that ended (attention ⚪, written at session end), no longer holds its issues: another session takes them without confirmation.
+A session can die without notice (terminal closed, crash). Every write updates `Session heartbeat`. A session whose heartbeat is older than the threshold (default 30 min) is **stale**. A stale session, or one that ended or is idle (attention ⚪ / 🟠), no longer holds its issues: another session takes them without confirmation. Two exceptions, by attention:
 
-What reconciliation shows as ⚪ stopped:
+- **paused** holds its issues whatever the heartbeat: only its agent process being gone (reconciliation on its machine) or `bind --force` frees them;
+- **background** does not move its heartbeat while its process runs, so it is stale only after `background_stale_minutes` (default 240).
 
-- a session shown as **working** whose heartbeat is stale (working sessions write all the time; silence means it died);
-- a session whose **agent process is gone**, when it ran on the machine doing the reconciliation (the agent's process id is recorded at session start);
-- a session shown as **waiting** is *not* stopped by age alone: waiting for the person for hours is normal, and is exactly what the board must keep showing.
+What reconciliation writes:
+
+- a session whose **agent process is gone**, when it ran on the machine doing the reconciliation (the agent's process id is recorded at session start) → ⚪ stopped, whatever its attention;
+- a session shown as **working** whose heartbeat is stale (working sessions write all the time; silence means it stopped) → 🟠 idle when its agent process is still alive on this machine, ⚪ stopped when it cannot be checked (another machine, the scheduled workflow);
+- a session shown as **background** with no process information → ⚪ stopped after `background_stale_minutes`; with its process alive it is left alone;
+- a session shown as **waiting**, **paused** or **idle** is *not* stopped by age alone: waiting for the person for hours is normal, and is exactly what the board must keep showing.
+
+Known limit: 🟠 idle is only written by a reconciliation on the session's own machine (another session starting there, `ai-session-flow sync`); the scheduled workflow has no process information and writes ⚪ stopped. Reconciliation judges a session of its own machine by the local session file (its attention and paused flag), not by the board's value, and writes the new value to that file too (with a new version), so the session's next event is a real change and is written. It writes nothing for a session that changed since it was read or has changes its flusher has not sent yet: that session is newer than the verdict.
 
 ## 8. Checkpoints and moving between machines
 
@@ -143,7 +160,7 @@ A session lives on one machine. Its conversation and any work not pushed stay th
 Some changes happen with no session open, mainly the merge of the pull request.
 
 - **How sync finds an issue's pull requests.** From the issue's timeline (pull requests that mention it or are linked to it) and from the pull requests of its repository whose branch is named after it (`branch_pattern`). A pull request with neither is invisible to sync. With `link.pull_request: refs | closes` (off by default), the Claude Code plugin closes that gap: after `gh pr create` in a session bound to an issue, the background flush finds the pull request (from the URL the command printed, else the newest open one of the branch whose head is in the repository the command ran in, never a fork's) and, when its body does not mention the issue, appends `Refs owner/repo#N` / `Closes owner/repo#N`; the mention creates the cross-reference sync reads. One attempt per `gh pr create`; nothing is told to the model.
-- **Required — CLI sync.** `ai-session-flow sync` checks every bound issue on the Project: ready to validate (§5.1) → stage validation (and the mapped column), attention ⚪; stale heartbeats → ⚪. It runs automatically when any session starts.
+- **Required — CLI sync.** `ai-session-flow sync` checks every bound issue on the Project: ready to validate (§5.1) → stage validation (and the mapped column), attention ⚪; stale heartbeats → ⚪ or 🟠 (§7). It runs automatically when any session starts.
 - **Optional — scheduled workflow.** A reusable GitHub Actions workflow runs the same sync on a schedule (e.g. every 30 min), so the board is current even when no session is open. It is installed in **one** repository, not in every repo, and needs a token that can write the Project (fine-grained PAT or GitHub App), since the default Actions token cannot write organization Projects.
 
 ## 10. Architecture
@@ -160,7 +177,7 @@ GitHub Project fields + issue comments
 
 - **Core:** a cross-platform CLI (Windows, macOS, Linux). Commands (draft): `start`, `bind <issue>`, `focus <issue>`, `stage <name>`, `attention <value>`, `handoff`, `abandon`, `sync`, `status`.
 - **Adapters:**
-  - **Claude Code plugin:** hooks map events to the CLI — prompt/tool events → working; permission request, stop and idle notification → waiting; session end → stopped; tool calls classified into stages (file edits → implementation; build/test commands → testing; app runs, requests, flashing → experimentation; `gh pr create` → review).
+  - **Claude Code plugin:** hooks map events to the CLI — prompt/tool events → working; permission request, stop, stop failure and idle notification → waiting; stop with a background task running → background; the pause command (`/ai-session-flow:pause`, stopped by the prompt hook before it reaches the model) → paused; session end → stopped; tool calls classified into stages (file edits → implementation; build/test commands → testing; app runs, requests, flashing → experimentation; `gh pr create` → review).
   - **Other agents with hooks:** same mapping.
   - **Agents without hooks:** an `AGENTS.md` snippet telling the agent to call the CLI at each transition. Less reliable, still useful.
 - **Token budget:** what the hooks give the model is paid in every later request, so it is kept to facts (no instruction that changes how the agent writes every turn) and capped: the session start context (≈300 tokens, once per session and after a compaction) and the notices (only when something happens, at most three). Unit tests hold both to the budget; everything else (stages, attention, the card, the push, sync) runs as code, with no model call.
@@ -171,7 +188,7 @@ GitHub Project fields + issue comments
 - Project (owner + number), field names and option names (so stages can be shown in any language).
 - Status field and stage → column map (§5.1).
 - Validation branch, ready-to-validate condition (`merged` or `release-after-merge` with repo and tag pattern) and branch-to-issue pattern.
-- Stale threshold, attention debounce, scheduled sync interval.
+- Stale thresholds (`stale_minutes`, `background_stale_minutes`), attention debounce, scheduled sync interval.
 - Command classification patterns.
 - Linking pull requests to the bound issue (`link.pull_request`: off, refs, closes; §9).
 

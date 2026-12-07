@@ -21,6 +21,7 @@ import {
 } from "./project.js";
 import { isStage, stageOrder, type ProgressStage, type Stage } from "./stages.js";
 import { claimLinks, queueCard } from "./local.js";
+import { attentionFromName, attentionOption, noticeFallbackOnce } from "./attention.js";
 import { isAlive, loadSession, safeName, sessionKey, sessionsDir, updateSession, type IssueState, type SessionState } from "./state.js";
 
 export function sessionConfig(s: SessionState): Config {
@@ -40,10 +41,24 @@ function stageFromName(config: Config, name: string | undefined): Stage | undefi
   return entry && isStage(entry[0]) ? entry[0] : undefined;
 }
 
-export function isStale(config: Config, heartbeat: string | undefined, now: Date): boolean {
+export function isStale(config: Config, heartbeat: string | undefined, now: Date, minutes = config.staleMinutes): boolean {
   if (!heartbeat) return true;
   const t = Date.parse(heartbeat);
-  return Number.isNaN(t) || now.getTime() - t > config.staleMinutes * 60_000;
+  return Number.isNaN(t) || now.getTime() - t > minutes * 60_000;
+}
+
+/**
+ * The session shown on the board no longer holds the issue, so another one may take it without
+ * --force. It ended (stopped) or is idle; or its heartbeat is stale. A paused session keeps its
+ * issues whatever the heartbeat (only sync, seeing its agent process gone, frees them); a session
+ * in background does not move its heartbeat while its process runs, so it gets the longer threshold (D7).
+ */
+export function holderGone(config: Config, remote: FieldValues, now: Date): boolean {
+  const f = config.fields;
+  const attention = attentionFromName(config, remote[f.attention]);
+  if (attention === "stopped" || attention === "idle") return true;
+  if (attention === "paused") return false;
+  return isStale(config, remote[f.heartbeat], now, attention === "background" ? config.backgroundStaleMinutes : config.staleMinutes);
 }
 
 export interface IssuePlan {
@@ -59,6 +74,8 @@ export interface IssuePlan {
   settled?: boolean;
   /** Attention differs but is still inside the debounce window: flush again at this time. */
   retryAt?: number;
+  /** The field lacks the session's attention option: this one was written instead (D9). */
+  attentionFallback?: string;
 }
 
 /** What to write for one issue, from the local state and the values on the board. Pure. */
@@ -70,6 +87,7 @@ export function planIssue(
   remote: FieldValues,
   boardOptions: { name: string }[] | undefined,
   now: Date,
+  attentionOptions?: { name: string }[],
 ): IssuePlan {
   const f = config.fields;
   const me = sessionKey(s);
@@ -80,8 +98,8 @@ export function planIssue(
 
   if (issue.bind) {
     // a session that ended (attention stopped) or went silent no longer holds the issue
-    const holderGone = remote[f.attention] === config.attention.stopped || isStale(config, remote[f.heartbeat], now);
-    if (holder && holder !== me && !issue.bind.force && !holderGone) {
+    const gone = holderGone(config, remote, now);
+    if (holder && holder !== me && !issue.bind.force && !gone) {
       plan.lost = `${key} is held by live session ${holder} (last activity ${remote[f.heartbeat]}); this session did not bind it. Use sub-issues for parallel work, or bind with --force to take it over.`;
       return plan;
     }
@@ -94,7 +112,7 @@ export function planIssue(
     plan.settled = true;
     if (holder !== me) {
       plan.set[f.session] = me;
-      plan.started = startEvent(config, s, max, holder ? { key: holder, how: holderGone ? "stale" : "forced" } : undefined);
+      plan.started = startEvent(config, s, max, holder ? { key: holder, how: gone ? "stale" : "forced" } : undefined);
     }
   } else if (holder !== me) {
     plan.lost = holder
@@ -122,7 +140,9 @@ export function planIssue(
 
   if (remote[f.stage] !== config.stages[max]) plan.set[f.stage] = config.stages[max];
 
-  const attention = config.attention[s.attention];
+  const option = attentionOption(config, s.attention, attentionOptions);
+  const attention = option.name;
+  if (option.fallback) plan.attentionFallback = attention;
   if (remote[f.attention] !== attention) {
     const due = Date.parse(s.attentionChangedAt) + config.attentionDebounceSeconds * 1000;
     if (s.attentionImmediate || issue.bind || remote[f.attention] === undefined || now.getTime() >= due) plan.set[f.attention] = attention;
@@ -230,6 +250,7 @@ export async function flushOnce(id: string, now = () => new Date()): Promise<Flu
   if (!projectCache.has(cacheKey)) projectCache.set(cacheKey, getProject(config.project.owner, config.project.number));
   const project = await projectCache.get(cacheKey)!;
   const boardOptions = config.board ? project.fields.get(config.board.field)?.options : undefined;
+  const attentionOptions = project.fields.get(config.fields.attention)?.options;
 
   const writes: FieldWrite[] = [];
   const outcomes = new Map<string, { plan: IssuePlan; itemId: string; issueId: string }>();
@@ -239,7 +260,7 @@ export async function flushOnce(id: string, now = () => new Date()): Promise<Flu
     if (issue.lost) continue;
     if (issue.max === "abandoned" && !issue.release && !issue.bind) continue;
     const item = await getOrAddItem(project, parseIssueRef(key), fieldNames(config));
-    const plan = planIssue(config, snapshot, key, issue, item.values, boardOptions, now());
+    const plan = planIssue(config, snapshot, key, issue, item.values, boardOptions, now(), attentionOptions);
     outcomes.set(key, { plan, itemId: item.itemId, issueId: item.issueId });
     for (const [field, value] of Object.entries(plan.set)) {
       writes.push(value === null ? { itemId: item.itemId, field, clear: true } : project.fields.get(field)?.dataType === "SINGLE_SELECT" ? { itemId: item.itemId, field, option: value } : { itemId: item.itemId, field, text: value });
@@ -330,11 +351,23 @@ export async function flushOnce(id: string, now = () => new Date()): Promise<Flu
       // a newer card update queued meanwhile stays queued
       if (issue.card && published.get(key) === issue.card.at) issue.card = undefined;
     }
-    if (!retryAt) s.attentionImmediate = false;
+    // a missing attention option is told once per session, not at every flush (D9)
+    const fallback = [...outcomes.values()].find((o) => o.plan.attentionFallback && !o.plan.lost)?.plan.attentionFallback;
+    if (fallback) noticeFallbackOnce(s, config, snapshot.attention, fallback);
+    settleImmediate(s, snapshot.version, retryAt);
     s.flushedVersion = Math.max(s.flushedVersion, snapshot.version);
     return s;
   });
   return { lost, retryAt };
+}
+
+/**
+ * After a flush: the "write attention at once" flag is done with, unless the flush waits for the
+ * debounce, or the session changed after the snapshot (a newer immediate value, e.g. paused,
+ * landed meanwhile and keeps its flag for the next pass).
+ */
+export function settleImmediate(s: SessionState, snapshotVersion: number, retryAt: number | undefined): void {
+  if (!retryAt && s.version === snapshotVersion) s.attentionImmediate = false;
 }
 
 const MIN_INTERVAL_MS = 3000;
