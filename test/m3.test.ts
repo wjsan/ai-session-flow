@@ -109,6 +109,56 @@ test("shell writes count as edits, branch switches only bind", async () => {
   assert.deepEqual(kinds("gh issue develop 9 --checkout"), ["switch"]);
 });
 
+test("a > inside quotes or a heredoc body is not a redirection (#12)", async () => {
+  const { classifyTool, compilePatterns } = await import("../src/classify.js");
+  const p = compilePatterns();
+  const edits = (command: string) => classifyTool("Bash", { command }, p).some((e) => e.kind === "edit");
+  // seen in a refinement session that only read files
+  assert.equal(edits(`node -e 'const l = lines.map(l=>JSON.parse(l))'`), false);
+  assert.equal(edits(`gh pr list --jq '.[] | "\\(.headRefName)->\\(.baseRefName)"'`), false);
+  assert.equal(edits(`python -c "print(1 > 0)"`), false);
+  assert.equal(edits(`node -e "console.log(\\"a > b\\")"`), false);
+  assert.equal(edits("cat <<'EOF'\nif a > b then\nEOF"), false);
+  assert.equal(edits("cat <<EOF | node -\nx => y\nEOF\nls"), false);
+  // real writes still count
+  assert.equal(edits("echo x > out.txt"), true);
+  assert.equal(edits(`echo "x" > "out file.txt"`), true);
+  assert.equal(edits("npm test >> log.txt"), true);
+  assert.equal(edits("cat <<EOF > file.txt\nhello\nEOF"), true);
+  assert.equal(edits(`node -e 'x=>y' > out.json`), true);
+  // as before: no file
+  assert.equal(edits("ls 2>&1"), false);
+  assert.equal(edits(`echo "a > b" > /dev/null`), false);
+  assert.equal(edits("Get-ChildItem > $null"), false);
+  assert.equal(edits("dir > nul"), false);
+  // a stray or escaped quote pairs with nothing
+  assert.equal(edits("# it's a test\necho x > out.txt\necho 'y'"), true);
+  assert.equal(edits("echo don\\'t > out.txt; echo 'ok'"), true);
+  assert.equal(edits("echo 'it'\\''s' > out.txt; echo 'x'"), true);
+  assert.equal(edits('echo \\" > out.txt; echo "ok"'), true);
+  const ps = (command: string) => classifyTool("PowerShell", { command }, p).some((e) => e.kind === "edit");
+  assert.equal(ps('Get-ChildItem "C:\\dir\\" > list.txt; Write-Host "done"'), true);
+  assert.equal(ps("$x = @'\nit's a > b\n'@\nWrite-Host $x"), false);
+  assert.equal(ps('$x = @"\nsay "a > b"\n"@\n$x > out.txt'), true);
+  // << that is not a heredoc
+  assert.equal(edits('python -c "print(1 << 3)"\necho hi > out.txt'), true);
+  assert.equal(edits('echo "usage <<file>>"\necho hi > out.txt'), true);
+  assert.equal(edits("x=$((1 << 2))\necho $x > out.txt"), true);
+  assert.equal(edits("grep a <<< abc\necho hi > out.txt"), true);
+  // several heredocs, <<-, \EOF
+  assert.equal(edits("cat <<A\nx > y\nA\ncat <<B\nz > w\nB"), false);
+  assert.equal(edits("cat <<A <<B\nx > y\nA\nz > w\nB"), false);
+  assert.equal(edits("cat <<-EOF\n\ta > b\n\tEOF\necho ok"), false);
+  assert.equal(edits("cat <<\\EOF\na > b\nEOF"), false);
+  assert.equal(edits("cat <<A\nx > y\nA\necho z > out.txt"), true);
+  // a string run by a shell launcher is a command line of its own
+  assert.equal(edits("bash -c 'npm run gen > src/gen.ts'"), true);
+  assert.equal(edits('cmd /c "dir > list.txt"'), true);
+  assert.equal(edits('pwsh -Command "Get-Date > d.txt"'), true);
+  assert.equal(edits("ssh host 'cat > remote.txt'"), true);
+  assert.equal(edits(`bash -c 'node -e "x=>y"'`), false);
+});
+
 test("issueInPrompt finds the issue the person names", async () => {
   const { issueInPrompt } = await import("../src/local.js");
   const config = parseConfig("project: { owner: acme, number: 1 }", "x.yml");
